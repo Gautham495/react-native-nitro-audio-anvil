@@ -13,7 +13,7 @@ enum AacConcatenator {
     }
 
     let fm = FileManager.default
-    guard fm.createFile(atPath: output.path, contents: nil) else {
+    guard AnvilFileProtection.createFile(at: output) else {
       throw AnvilError(.io, "Cannot create \(output.path)")
     }
     let out = try FileHandle(forWritingTo: output)

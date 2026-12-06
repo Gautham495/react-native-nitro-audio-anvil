@@ -30,7 +30,7 @@ final class AacSegmentWriter {
     let bytesPerMs = Double(aacBitrate) / 8000.0
     self.fsyncEveryBytes = max(1024, Int(bytesPerMs * fsyncIntervalMs))
 
-    guard FileManager.default.createFile(atPath: url.path, contents: nil) else {
+    guard AnvilFileProtection.createFile(at: url) else {
       throw AnvilError(.io, "Cannot create \(url.path)")
     }
     handle = try FileHandle(forWritingTo: url)

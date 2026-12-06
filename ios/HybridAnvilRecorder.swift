@@ -177,7 +177,18 @@ final class HybridAnvilRecorder: HybridAnvilRecorderSpec {
   private func performStart() throws {
     guard state == .idle else { throw AnvilError(.state, "start() is only valid in idle state (now \(state))") }
     try checkPermission()
-    try FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(
+      at: folderURL,
+      withIntermediateDirectories: true,
+      attributes: AnvilFileProtection.attributes
+    )
+    // The folder may pre-exist (resume) with a stricter inherited class; new files inherit
+    // from it, so fix the folder too.
+    AnvilFileProtection.apply(to: folderURL)
+    // Console.app breadcrumb: anything other than CompleteUntilFirstUserAuthentication /
+    // None here means closed segments are unreadable while the phone is locked.
+    let protection = ((try? FileManager.default.attributesOfItem(atPath: folderURL.path))?[.protectionKey] as? FileProtectionType)?.rawValue ?? "unknown"
+    print("🎙️ Anvil recording folder \(folderURL.lastPathComponent): data protection = \(protection)")
     try session.activate(preferredSampleRate: config.sampleRate)
     checkStorage()
     if pendingDiscontinuityForResume {

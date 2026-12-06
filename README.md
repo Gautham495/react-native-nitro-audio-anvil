@@ -409,6 +409,12 @@ For the archival case — one file at the end — call `Anvil.concatenate` after
 
 Without `UIBackgroundModes = audio`, iOS suspends your app within 30 seconds of backgrounding and your recording stops. See [iOS quirks](./ios-quirks.md) for the full explanation.
 
+#### Uploading from the lock screen — data protection
+
+Anvil creates every segment, manifest and sentinel with `NSFileProtectionCompleteUntilFirstUserAuthentication`, and sets the same class on the recording folder. This matters the moment you upload while the phone is **locked**: under `NSFileProtectionComplete` / `CompleteUnlessOpen` (what the Data Protection capability gives you by default, or what a folder may inherit) iOS lets Anvil keep _creating_ segments while locked, but a segment that has been closed cannot be opened again until the user unlocks — so your PUT reads an empty body or throws, while the live PCM stream to your STT keeps working because it never touches a file. If your app enables the Data Protection capability, keep `outputDirectory` somewhere Anvil owns (it fixes the class itself) and do not raise the class on those files afterwards.
+
+The same rule applies to whatever uploads the files: `uploadTask(with:fromFile:)` on a background `URLSession` is read by `nsurlsessiond`, a separate process that is also subject to data protection.
+
 ### Android
 
 **Declared by the library and merged automatically:**

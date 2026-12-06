@@ -21,7 +21,7 @@ enum UploadSentinelStore {
   static func mark(folder: URL, filename: String) throws {
     let url = sentinelURL(folder: folder, filename: filename)
     if FileManager.default.fileExists(atPath: url.path) { return }
-    guard FileManager.default.createFile(atPath: url.path, contents: nil) else {
+    guard AnvilFileProtection.createFile(at: url) else {
       throw AnvilError(.io, "Cannot create sentinel \(url.lastPathComponent)")
     }
   }

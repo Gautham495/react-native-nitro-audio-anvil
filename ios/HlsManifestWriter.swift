@@ -79,7 +79,7 @@ final class HlsManifestWriter {
     let contents = render(sealed: sealed)
     // Ensure no stale .tmp — a previous crash could have left one.
     try? FileManager.default.removeItem(at: tempURL)
-    guard FileManager.default.createFile(atPath: tempURL.path, contents: nil) else {
+    guard AnvilFileProtection.createFile(at: tempURL) else {
       throw AnvilError(.io, "Cannot create \(tempURL.path)")
     }
     let handle = try FileHandle(forWritingTo: tempURL)
