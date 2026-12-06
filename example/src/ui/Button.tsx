@@ -10,6 +10,12 @@ import { colors, radius, spacing } from '../theme';
 
 type Variant = 'record' | 'play' | 'upload' | 'neutral' | 'danger' | 'ghost';
 
+/**
+ * Three weights of button:
+ * - filled (`record`, `play`, `upload`): the one main action in a group
+ * - outlined (`neutral`, `danger`): everything else
+ * - text only (`ghost`): the least important action
+ */
 export function Button({
   title,
   onPress,
@@ -30,7 +36,8 @@ export function Button({
     <Pressable
       onPress={onPress}
       disabled={disabled}
-      style={({ pressed }) => [
+      accessibilityRole="button"
+      style={({ pressed }: { pressed: boolean }) => [
         styles.base,
         compact ? styles.compact : styles.regular,
         { backgroundColor: tone.background, borderColor: tone.border },
@@ -60,23 +67,31 @@ const TONES: Record<
   Variant,
   { background: string; border: string; text: string }
 > = {
-  record: { background: colors.record, border: colors.record, text: '#1A0B07' },
-  play: { background: colors.play, border: colors.play, text: '#06180D' },
-  upload: { background: colors.upload, border: colors.upload, text: '#06122B' },
+  record: {
+    background: colors.record,
+    border: colors.record,
+    text: colors.onAccent,
+  },
+  play: { background: colors.play, border: colors.play, text: colors.onAccent },
+  upload: {
+    background: colors.upload,
+    border: colors.upload,
+    text: colors.onAccent,
+  },
   neutral: {
-    background: colors.cardRaised,
+    background: colors.card,
     border: colors.border,
     text: colors.text,
   },
   danger: {
-    background: 'transparent',
-    border: colors.danger,
+    background: colors.card,
+    border: colors.border,
     text: colors.danger,
   },
   ghost: {
     background: 'transparent',
-    border: colors.border,
-    text: colors.muted,
+    border: 'transparent',
+    text: colors.upload,
   },
 };
 
@@ -88,15 +103,15 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   regular: {
-    paddingVertical: 14,
+    paddingVertical: 13,
     paddingHorizontal: spacing.lg,
     flexGrow: 1,
     flexBasis: 0,
   },
-  compact: { paddingVertical: 8, paddingHorizontal: spacing.md },
-  pressed: { opacity: 0.8, transform: [{ scale: 0.98 }] },
+  compact: { paddingVertical: 7, paddingHorizontal: spacing.md },
+  pressed: { opacity: 0.6 },
   disabled: { opacity: 0.35 },
-  label: { fontSize: 15, fontWeight: '700', letterSpacing: 0.2 },
-  labelCompact: { fontSize: 13 },
+  label: { fontSize: 16, fontWeight: '600' },
+  labelCompact: { fontSize: 14 },
   row: { flexDirection: 'row', gap: spacing.sm },
 });

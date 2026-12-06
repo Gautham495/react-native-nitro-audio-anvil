@@ -23,7 +23,7 @@ export function ProgressBar({
       onLayout={(event: LayoutChangeEvent) => {
         widthRef.current = Math.max(1, event.nativeEvent.layout.width);
       }}
-      onPress={(event) =>
+      onPress={(event: { nativeEvent: { locationX: number } }) =>
         onSeek?.(event.nativeEvent.locationX / widthRef.current)
       }
       disabled={!onSeek}
@@ -41,7 +41,7 @@ export function ProgressBar({
 
 const styles = StyleSheet.create({
   track: {
-    height: 8,
+    height: 6,
     borderRadius: radius.pill,
     backgroundColor: colors.cardRaised,
     overflow: 'hidden',

@@ -19,37 +19,42 @@ export function RecoveryCard({
   if (orphans.length === 0) return null;
   return (
     <Card
-      title="Recovered recordings"
-      badge={`${orphans.length} unsealed folder${orphans.length === 1 ? '' : 's'}`}
+      title="Unfinished recordings"
+      badge={`${orphans.length} found`}
     >
-      {orphans.map((orphan) => (
-        <View key={orphan.recordingId} style={styles.row}>
-          <View style={styles.rowText}>
-            <Text style={styles.rowTitle}>{orphan.recordingId}</Text>
-            <Text style={styles.rowMeta} numberOfLines={2}>
-              {orphan.segments.length} segments ·{' '}
-              {formatClock(orphan.totalDurationMs)}
-              {orphan.wasInterrupted ? '  ⚡ interrupted' : ''}
-            </Text>
-            <Text style={styles.rowSub} numberOfLines={1}>
-              {orphan.folderPath}
-            </Text>
-          </View>
+      <Text style={styles.body}>
+        The app closed before these were stopped. Nothing was lost. Keep
+        recording into one, finish it as it is, or delete it.
+      </Text>
+      {orphans.map((orphan, index) => (
+        <View
+          key={orphan.recordingId}
+          style={[styles.item, index > 0 && styles.itemDivider]}
+        >
+          <Text style={styles.name} selectable>
+            {orphan.recordingId}
+          </Text>
+          <Text style={styles.meta}>
+            {formatClock(orphan.totalDurationMs)} recorded in{' '}
+            {orphan.segments.length} segment
+            {orphan.segments.length === 1 ? '' : 's'}
+            {orphan.wasInterrupted ? ', ended by an interruption' : ''}
+          </Text>
           <View style={styles.actions}>
             <Button
-              title="Resume"
+              title="Keep recording"
               variant="record"
               compact
               onPress={() => onResume(orphan)}
             />
             <Button
-              title="Finalize"
-              variant="upload"
+              title="Finish"
+              variant="neutral"
               compact
               onPress={() => onFinalize(orphan)}
             />
             <Button
-              title="Discard"
+              title="Delete"
               variant="danger"
               compact
               onPress={() => onDiscard(orphan)}
@@ -62,15 +67,18 @@ export function RecoveryCard({
 }
 
 const styles = StyleSheet.create({
-  row: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-    paddingVertical: spacing.xs,
+  body: { color: colors.muted, fontSize: 15, lineHeight: 21 },
+  item: { gap: spacing.xs, paddingVertical: spacing.md },
+  itemDivider: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: colors.border,
   },
-  rowText: { flex: 1, gap: 2 },
-  rowTitle: { color: colors.text, fontSize: 14, fontWeight: '600' },
-  rowMeta: { color: colors.muted, fontSize: 12, fontVariant: ['tabular-nums'] },
-  rowSub: { color: colors.faint, fontSize: 10 },
-  actions: { flexDirection: 'column', gap: spacing.xs },
+  name: { color: colors.text, fontSize: 15, fontWeight: '600' },
+  meta: {
+    color: colors.muted,
+    fontSize: 13,
+    lineHeight: 18,
+    fontVariant: ['tabular-nums'],
+  },
+  actions: { flexDirection: 'row', gap: spacing.sm, marginTop: spacing.sm },
 });

@@ -1,13 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Alert,
+  Linking,
   Platform,
+  Pressable,
   SafeAreaView,
   ScrollView,
   Share,
   StatusBar,
   StyleSheet,
+  Switch,
   Text,
+  View,
 } from 'react-native';
 import Clipboard from '@react-native-clipboard/clipboard';
 
@@ -22,10 +26,10 @@ import {
   type SpeakerWindow,
 } from 'react-native-nitro-audio-anvil';
 
-import { Card, Row } from './ui/Card';
 import { Button, ButtonRow } from './ui/Button';
 import { LevelMeter } from './ui/LevelMeter';
 import { EventLog } from './EventLog';
+import { ListenCard } from './ListenCard';
 import { RecordingsList } from './RecordingsList';
 import { RecoveryCard } from './RecoveryCard';
 import { UploadCard, type UploadTarget } from './UploadCard';
@@ -121,7 +125,7 @@ export default function App() {
           setSegments((prev) => [...prev, segment]);
           setDurationMs(recorder.totalDurationMs);
           log(
-            `segment ${segment.filename} · ${formatClock(segment.durationMs)}`
+            `segment ${segment.filename}, ${formatClock(segment.durationMs)}`
           );
         }),
         recorder.addManifestUpdatedListener((path) => {
@@ -129,11 +133,11 @@ export default function App() {
         }),
         recorder.addInterruptionListener((event) => {
           log(
-            `interruption ${event.phase} · ${event.reason} · resume=${event.shouldResume}`
+            `interruption ${event.phase}, ${event.reason}, resume=${event.shouldResume}`
           );
         }),
         recorder.addRouteChangeListener((event) => {
-          log(`route ${event.reason} → ${event.inputName || '?'}`);
+          log(`route ${event.reason}: ${event.inputName || '?'}`);
         }),
         recorder.addStorageWarningListener((event) => {
           log(`storage warn: ${formatBytes(event.freeBytes)} free`);
@@ -183,7 +187,7 @@ export default function App() {
   const requestPermission = useCallback(async () => {
     const status = await Anvil.requestPermission();
     setPermission(status);
-    log(`requestPermission → ${status}`);
+    log(`requestPermission: ${status}`);
   }, [log]);
 
   const startRecording = useCallback(async () => {
@@ -195,7 +199,7 @@ export default function App() {
       setHlsUrl(null);
       setUploadTarget(null);
       pcmSequence.current = 0;
-      log(`start recording → ${id}`);
+      log(`start recording: ${id}`);
 
       const recorder = await recorderService.begin({
         recordingId: id,
@@ -217,7 +221,7 @@ export default function App() {
       setSegments(finalSegments);
       setRecordingState('stopped');
       setDurationMs(finalSegments.reduce((acc, s) => acc + s.durationMs, 0));
-      log(`stopped · ${finalSegments.length} segments`);
+      log(`stopped, ${finalSegments.length} segments`);
     } catch (error) {
       log(`stop failed: ${String(error)}`);
     }
@@ -250,7 +254,7 @@ export default function App() {
       return;
     }
     if (detachSync.current) return;
-    log(`start streaming to R2 → recording ${recorder.recordingId}`);
+    log(`start streaming to R2: recording ${recorder.recordingId}`);
     detachSync.current = attachHlsSync(recorder, (event) => {
       reportSyncEvent(event, log);
       if (event.kind === 'manifest' && event.url) {
@@ -272,7 +276,7 @@ export default function App() {
     if (!recordingId) return;
     try {
       const outputPath = `${OUTPUT_DIRECTORY}/${recordingId}.aac`;
-      log(`concatenating → ${basename(outputPath)}`);
+      log(`concatenating: ${basename(outputPath)}`);
       const result = await recorderService.concatenate(recordingId, outputPath);
       setFullFile(result);
       setUploadTarget({
@@ -281,7 +285,7 @@ export default function App() {
         durationMs: result.durationMs,
       });
       log(
-        `concatenated: ${formatBytes(result.fileSize)} · ${formatClock(result.durationMs)}`
+        `concatenated: ${formatBytes(result.fileSize)}, ${formatClock(result.durationMs)}`
       );
     } catch (error) {
       log(`concatenate failed: ${String(error)}`);
@@ -292,7 +296,7 @@ export default function App() {
     if (!recordingId) return;
     try {
       const removed = await recorderService.deleteRecording(recordingId);
-      log(`delete ${recordingId} → ${removed}`);
+      log(`delete ${recordingId}: ${removed}`);
       setRecordingId(null);
       setSegments([]);
       setFullFile(null);
@@ -308,7 +312,7 @@ export default function App() {
   const resumeOrphan = useCallback(
     async (orphan: RecoveredRecording) => {
       try {
-        log(`resume orphan → ${orphan.recordingId}`);
+        log(`resume orphan: ${orphan.recordingId}`);
         pcmSequence.current = 0;
         const recorder = await recorderService.begin({
           recordingId: orphan.recordingId,
@@ -337,7 +341,7 @@ export default function App() {
     async (orphan: RecoveredRecording) => {
       try {
         const outputPath = `${OUTPUT_DIRECTORY}/${orphan.recordingId}.aac`;
-        log(`finalize orphan → ${basename(outputPath)}`);
+        log(`finalize orphan: ${basename(outputPath)}`);
         const result = await recorderService.concatenate(
           orphan.recordingId,
           outputPath
@@ -356,7 +360,7 @@ export default function App() {
           prev.filter((o) => o.recordingId !== orphan.recordingId)
         );
         log(
-          `finalized: ${formatBytes(result.fileSize)} · ${formatClock(result.durationMs)}`
+          `finalized: ${formatBytes(result.fileSize)}, ${formatClock(result.durationMs)}`
         );
       } catch (error) {
         log(`finalize failed: ${String(error)}`);
@@ -372,12 +376,34 @@ export default function App() {
         const removed = await recorderService.deleteRecording(
           orphan.recordingId
         );
-        log(`discard orphan ${orphan.recordingId} → ${removed}`);
+        log(`discard orphan ${orphan.recordingId}: ${removed}`);
         setOrphans((prev) =>
           prev.filter((o) => o.recordingId !== orphan.recordingId)
         );
       } catch (error) {
         log(`discard orphan failed: ${String(error)}`);
+      }
+    },
+    [log]
+  );
+
+  const openUrl = useCallback(
+    async (url: string) => {
+      try {
+        await Linking.openURL(url);
+      } catch (error) {
+        log(`open failed: ${String(error)}`);
+      }
+    },
+    [log]
+  );
+
+  const shareUrl = useCallback(
+    async (url: string) => {
+      try {
+        await Share.share({ message: url });
+      } catch (error) {
+        log(`share failed: ${String(error)}`);
       }
     },
     [log]
@@ -399,128 +425,205 @@ export default function App() {
 
   const canStream =
     recordingState === 'recording' || recordingState === 'paused';
+  const isRecording = recordingState === 'recording';
+  const segmentCount = `${segments.length} segment${
+    segments.length === 1 ? '' : 's'
+  }`;
+
+  const statusText =
+    recordingState === 'recording'
+      ? isStreaming
+        ? 'Recording and streaming live'
+        : 'Recording'
+      : recordingState === 'paused'
+        ? 'Paused'
+        : recordingState === 'stopped'
+          ? 'Stopped'
+          : recordingState === 'idle'
+            ? 'Ready'
+            : recordingState;
+
+  const statusColor =
+    recordingState === 'recording'
+      ? colors.record
+      : recordingState === 'paused'
+        ? colors.warn
+        : colors.faint;
+
+  const transportTitle = canStream
+    ? 'Stop recording'
+    : recordingState === 'stopped'
+      ? 'Record again'
+      : 'Start recording';
+
+  const transportHint =
+    recordingState === 'recording'
+      ? `${segmentCount} saved on this phone so far`
+      : recordingState === 'paused'
+        ? 'Nothing is being captured while paused'
+        : recordingState === 'stopped'
+          ? `${segmentCount}, ${formatClock(durationMs)} in total`
+          : 'Audio is written to disk twice a second as you talk';
 
   return (
     <SafeAreaView style={styles.safe}>
-      <StatusBar barStyle="light-content" backgroundColor={colors.background} />
-      <ScrollView contentContainerStyle={styles.scroll}>
-        <Text style={styles.title}>Anvil 2.0</Text>
-        <Text style={styles.subtitle}>
-          HLS-native recorder · stream to R2 · live listen anywhere
-        </Text>
+      <StatusBar barStyle="dark-content" backgroundColor={colors.background} />
+      <ScrollView style={styles.page} contentContainerStyle={styles.scroll}>
+        {/* The recorder itself: status, clock, input level, transport. */}
+        <View style={styles.deck}>
+          <Text style={styles.appName}>Anvil recorder</Text>
 
-        <RecoveryCard
-          orphans={orphans}
-          onResume={resumeOrphan}
-          onFinalize={finalizeOrphan}
-          onDiscard={discardOrphan}
-        />
+          <View style={styles.statusRow}>
+            <View style={[styles.statusDot, { backgroundColor: statusColor }]} />
+            <Text style={styles.statusText}>{statusText}</Text>
+          </View>
 
-        <Card title="Recorder" badge={recordingState}>
-          <Row label="permission" value={permission} />
-          <Row label="recording id" value={recordingId ?? '—'} mono />
-          <Row label="duration" value={formatClock(durationMs)} mono />
-          <Row label="segments" value={`${segments.length}`} mono />
-          <Row
-            label="streaming"
-            value={isStreaming ? 'live to R2' : 'off'}
-            mono
-          />
-          <LevelMeter rms={rms} active={recordingState === 'recording'} />
-          <ButtonRow>
-            {permission !== 'granted' ? (
-              <Button
-                title="Grant mic"
-                variant="record"
-                onPress={requestPermission}
-              />
-            ) : recordingState === 'idle' || recordingState === 'stopped' ? (
-              <Button
-                title="Record"
-                variant="record"
-                onPress={startRecording}
-              />
-            ) : (
-              <>
+          <Text style={[styles.clock, !isRecording && styles.clockIdle]}>
+            {formatClock(durationMs)}
+          </Text>
+
+          <LevelMeter rms={rms} active={isRecording} />
+
+          {permission !== 'granted' ? (
+            <View style={styles.permission}>
+              <Text style={styles.transportHint}>
+                Anvil needs the microphone before it can record.
+              </Text>
+              <ButtonRow>
                 <Button
-                  title={recordingState === 'recording' ? 'Pause' : 'Resume'}
+                  title="Allow microphone"
+                  variant="record"
+                  onPress={requestPermission}
+                />
+              </ButtonRow>
+            </View>
+          ) : (
+            <View style={styles.transport}>
+              <Pressable
+                onPress={canStream ? stopRecording : startRecording}
+                accessibilityRole="button"
+                accessibilityLabel={transportTitle}
+                style={({ pressed }: { pressed: boolean }) => [
+                  styles.transportButton,
+                  pressed && styles.transportPressed,
+                ]}
+              >
+                <View
+                  style={canStream ? styles.stopGlyph : styles.recordGlyph}
+                />
+              </Pressable>
+              <View style={styles.transportText}>
+                <Text style={styles.transportTitle}>{transportTitle}</Text>
+                <Text style={styles.transportHint}>{transportHint}</Text>
+              </View>
+              {canStream ? (
+                <Button
+                  title={isRecording ? 'Pause' : 'Resume'}
                   variant="neutral"
+                  compact
                   onPress={pauseOrResume}
                 />
-                <Button title="Stop" variant="danger" onPress={stopRecording} />
-              </>
-            )}
-          </ButtonRow>
-          {canStream ? (
-            <ButtonRow>
-              {isStreaming ? (
-                <Button
-                  title="Stop streaming"
-                  variant="danger"
-                  onPress={stopStreaming}
-                />
-              ) : (
-                <Button
-                  title="Start streaming to R2"
-                  variant="upload"
-                  onPress={startStreaming}
-                />
-              )}
-            </ButtonRow>
-          ) : null}
+              ) : null}
+            </View>
+          )}
+        </View>
+
+        <View style={styles.body}>
+          <View style={styles.setting}>
+            <View style={styles.settingText}>
+              <Text style={styles.settingTitle}>Stream while recording</Text>
+              <Text style={styles.settingHint}>
+                {canStream
+                  ? 'Each segment uploads to R2 as soon as it is written, so people can listen live.'
+                  : 'Start a recording to turn this on.'}
+              </Text>
+            </View>
+            <Switch
+              value={isStreaming}
+              onValueChange={(on: boolean) =>
+                on ? startStreaming() : stopStreaming()
+              }
+              disabled={!canStream}
+              trackColor={{ true: colors.upload, false: colors.cardRaised }}
+            />
+          </View>
+
           {recordingId ? (
-            <ButtonRow>
+            <View style={[styles.setting, styles.settingDivider]}>
+              <View style={styles.settingText}>
+                <Text style={styles.settingTitle}>Recording name</Text>
+                <Text style={styles.settingHint} selectable>
+                  {recordingId}
+                </Text>
+              </View>
               <Button
-                title="Copy recording id"
+                title="Copy"
                 variant="ghost"
+                compact
                 onPress={() =>
-                  copyToClipboard(recordingId, `recording id ${recordingId}`)
+                  copyToClipboard(recordingId, `recording name ${recordingId}`)
                 }
               />
-            </ButtonRow>
+            </View>
           ) : null}
+
           {recordingState === 'stopped' && recordingId ? (
-            <ButtonRow>
-              <Button
-                title="Concatenate → archive"
-                variant="upload"
-                onPress={concatenate}
-              />
-              <Button
-                title="Discard folder"
-                variant="danger"
-                onPress={discardCurrent}
-              />
-            </ButtonRow>
+            <View style={styles.afterStop}>
+              <ButtonRow>
+                <Button
+                  title="Join into one file"
+                  variant="neutral"
+                  onPress={concatenate}
+                />
+                <Button
+                  title="Delete recording"
+                  variant="danger"
+                  onPress={discardCurrent}
+                />
+              </ButtonRow>
+            </View>
           ) : null}
-        </Card>
 
-        <RecordingsList
-          fullFile={fullFile}
-          segments={segments}
-          hlsUrl={hlsUrl}
-          onPlayLocal={() => {}}
-          onCopyHlsUrl={(url) => copyToClipboard(url, 'HLS URL')}
-          onShare={shareFile}
-          onUploadTarget={(segment) =>
-            setUploadTarget({
-              path: segment.filePath,
-              sizeBytes: segment.fileSize,
-              durationMs: segment.durationMs,
-            })
-          }
-        />
+          <RecoveryCard
+            orphans={orphans}
+            onResume={resumeOrphan}
+            onFinalize={finalizeOrphan}
+            onDiscard={discardOrphan}
+          />
 
-        <UploadCard
-          target={uploadTarget}
-          onUploaded={(url) => {
-            log(`archive URL: ${url}`);
-            copyToClipboard(url, 'archive URL');
-          }}
-          log={log}
-        />
+          <ListenCard
+            hlsUrl={hlsUrl}
+            isStreaming={isStreaming}
+            isStopped={recordingState === 'stopped'}
+            onCopy={copyToClipboard}
+            onOpen={openUrl}
+            onShare={shareUrl}
+          />
 
-        <EventLog lines={eventLines} />
+          <RecordingsList
+            fullFile={fullFile}
+            segments={segments}
+            onShare={shareFile}
+            onUploadTarget={(segment) =>
+              setUploadTarget({
+                path: segment.filePath,
+                sizeBytes: segment.fileSize,
+                durationMs: segment.durationMs,
+              })
+            }
+          />
+
+          <UploadCard
+            target={uploadTarget}
+            onUploaded={(url) => {
+              log(`whole recording uploaded: ${url}`);
+              copyToClipboard(url, 'recording link');
+            }}
+            log={log}
+          />
+
+          <EventLog lines={eventLines} />
+        </View>
       </ScrollView>
     </SafeAreaView>
   );
@@ -530,22 +633,94 @@ function reportSyncEvent(event: HlsSyncEvent, log: (line: string) => void) {
   if (event.error) {
     log(`sync ${event.kind} ${event.filename} failed: ${event.error}`);
   } else {
-    log(`sync ${event.kind} ${event.filename} → ${event.url ?? 'ok'}`);
+    log(`sync ${event.kind} ${event.filename}: ${event.url ?? 'ok'}`);
   }
 }
 
 const styles = StyleSheet.create({
   safe: { flex: 1, backgroundColor: colors.background },
-  scroll: {
-    padding: spacing.lg,
-    gap: spacing.lg,
-    paddingBottom: Platform.select({ ios: 40, default: 24 }),
+  page: { backgroundColor: colors.card },
+  scroll: { paddingBottom: Platform.select({ ios: 40, default: 24 }) },
+
+  // Recorder deck
+  deck: {
+    backgroundColor: colors.background,
+    paddingHorizontal: spacing.lg,
+    paddingTop: spacing.md,
+    paddingBottom: spacing.xl,
+    gap: spacing.md,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: colors.border,
   },
-  title: {
+  appName: { color: colors.muted, fontSize: 15, fontWeight: '600' },
+  statusRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    marginTop: spacing.lg,
+  },
+  statusDot: { width: 10, height: 10, borderRadius: 5 },
+  statusText: { color: colors.text, fontSize: 17, fontWeight: '600' },
+  clock: {
     color: colors.text,
-    fontSize: 24,
-    fontWeight: '800',
-    letterSpacing: 0.5,
+    fontSize: 76,
+    lineHeight: 82,
+    fontWeight: '300',
+    letterSpacing: -2,
+    fontVariant: ['tabular-nums'],
+    marginLeft: -3,
   },
-  subtitle: { color: colors.muted, fontSize: 13, marginTop: -spacing.md },
+  clockIdle: { color: colors.faint },
+
+  // Transport
+  transport: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
+    marginTop: spacing.md,
+  },
+  transportButton: {
+    width: 68,
+    height: 68,
+    borderRadius: 34,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.card,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  transportPressed: { backgroundColor: colors.cardRaised },
+  recordGlyph: {
+    width: 30,
+    height: 30,
+    borderRadius: 15,
+    backgroundColor: colors.record,
+  },
+  stopGlyph: {
+    width: 24,
+    height: 24,
+    borderRadius: 5,
+    backgroundColor: colors.text,
+  },
+  transportText: { flex: 1, gap: 2 },
+  transportTitle: { color: colors.text, fontSize: 17, fontWeight: '600' },
+  transportHint: { color: colors.muted, fontSize: 14, lineHeight: 19 },
+  permission: { gap: spacing.md, marginTop: spacing.md },
+
+  // Page body
+  body: { backgroundColor: colors.card, paddingHorizontal: spacing.lg },
+  setting: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
+    paddingVertical: spacing.lg,
+  },
+  settingDivider: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: colors.border,
+  },
+  settingText: { flex: 1, gap: 2 },
+  settingTitle: { color: colors.text, fontSize: 16, fontWeight: '600' },
+  settingHint: { color: colors.muted, fontSize: 14, lineHeight: 19 },
+  afterStop: { paddingBottom: spacing.lg },
 });

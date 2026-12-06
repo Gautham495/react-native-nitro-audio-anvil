@@ -7,101 +7,106 @@ import { basename, colors, formatBytes, formatClock, spacing } from './theme';
 export function RecordingsList({
   fullFile,
   segments,
-  hlsUrl,
-  onPlayLocal,
-  onCopyHlsUrl,
   onShare,
   onUploadTarget,
 }: {
   fullFile: RecordingSegment | null;
   segments: RecordingSegment[];
-  /** CDN URL of `manifest.m3u8` for the current recording, once any segment has uploaded. */
-  hlsUrl: string | null;
-  onPlayLocal: (segment: RecordingSegment, title: string) => void;
-  onCopyHlsUrl: (url: string) => void;
   onShare: (fullFile: RecordingSegment) => void;
   onUploadTarget: (segment: RecordingSegment) => void;
 }) {
-  if (!fullFile && segments.length === 0 && !hlsUrl) return null;
+  if (!fullFile && segments.length === 0) return null;
   return (
     <Card
-      title="Recordings"
+      title="Files on this phone"
       badge={`${segments.length} segment${segments.length === 1 ? '' : 's'}`}
     >
-      {hlsUrl ? (
-        <View style={[styles.row, styles.hlsRow]}>
-          <View style={styles.rowText}>
-            <Text style={styles.rowTitle}>HLS manifest on R2</Text>
-            <Text style={styles.rowMeta} numberOfLines={2}>
-              {hlsUrl}
-            </Text>
-          </View>
-          <Button
-            title="Copy"
-            variant="upload"
-            compact
-            onPress={() => onCopyHlsUrl(hlsUrl)}
-          />
-        </View>
-      ) : null}
       {fullFile ? (
-        <View style={[styles.row, styles.fullRow]}>
+        <View style={styles.full}>
           <View style={styles.rowText}>
-            <Text style={styles.rowTitle}>Full recording (concatenated)</Text>
-            <Text style={styles.rowMeta}>
-              {formatClock(fullFile.durationMs)} ·{' '}
-              {formatBytes(fullFile.fileSize)} · {basename(fullFile.filePath)}
+            <Text style={styles.name}>{basename(fullFile.filePath)}</Text>
+            <Text style={styles.meta}>
+              The whole recording as one file, {formatClock(fullFile.durationMs)}{' '}
+              long, {formatBytes(fullFile.fileSize)}
             </Text>
           </View>
-          <Button
-            title="↑"
-            variant="upload"
-            compact
-            onPress={() => onUploadTarget(fullFile)}
-          />
-          <Button
-            title="⇪"
-            variant="ghost"
-            compact
-            onPress={() => onShare(fullFile)}
-          />
+          <View style={styles.fullActions}>
+            <Button
+              title="Upload"
+              variant="upload"
+              compact
+              onPress={() => onUploadTarget(fullFile)}
+            />
+            <Button
+              title="Share"
+              variant="neutral"
+              compact
+              onPress={() => onShare(fullFile)}
+            />
+          </View>
         </View>
       ) : null}
-      {segments.map((segment) => (
-        <View key={segment.filePath} style={styles.row}>
-          <View style={styles.rowText}>
-            <Text style={styles.rowTitle}>
-              {segment.filename}
-              {segment.wasInterrupted
-                ? `  ⚡ ${segment.interruptionReason ?? 'interrupted'}`
-                : ''}
-              {segment.routeChanged ? '  🎧 route' : ''}
-            </Text>
-            <Text style={styles.rowMeta}>
-              {formatClock(segment.durationMs)} @{' '}
-              {formatClock(segment.mediaStartMs)} ·{' '}
-              {formatBytes(segment.fileSize)} · sha {segment.sha256.slice(0, 8)}
-            </Text>
+
+      <View>
+        {segments.map((segment, index) => (
+          <View
+            key={segment.filePath}
+            style={[styles.row, index > 0 && styles.rowDivider]}
+          >
+            <View style={styles.rowText}>
+              <Text style={styles.name}>{segment.filename}</Text>
+              <Text style={styles.meta}>
+                {formatClock(segment.durationMs)} long, starts at{' '}
+                {formatClock(segment.mediaStartMs)}
+              </Text>
+              {segment.wasInterrupted ? (
+                <Text style={styles.flag}>
+                  Cut short by {segment.interruptionReason ?? 'an interruption'}
+                </Text>
+              ) : null}
+              {segment.routeChanged ? (
+                <Text style={styles.flag}>The input device changed here</Text>
+              ) : null}
+            </View>
+            <View style={styles.rowEnd}>
+              <Text style={styles.size}>{formatBytes(segment.fileSize)}</Text>
+              <Text style={styles.hash}>{segment.sha256.slice(0, 8)}</Text>
+            </View>
           </View>
-        </View>
-      ))}
+        ))}
+      </View>
     </Card>
   );
 }
 
 const styles = StyleSheet.create({
-  row: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm },
-  hlsRow: {
-    paddingBottom: spacing.md,
-    borderBottomWidth: 1,
-    borderBottomColor: colors.border,
+  full: {
+    gap: spacing.md,
+    padding: spacing.md,
+    borderRadius: 10,
+    backgroundColor: colors.background,
   },
-  fullRow: {
-    paddingBottom: spacing.md,
-    borderBottomWidth: 1,
-    borderBottomColor: colors.border,
+  fullActions: { flexDirection: 'row', gap: spacing.sm },
+  row: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: spacing.md,
+    paddingVertical: spacing.md,
+  },
+  rowDivider: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: colors.border,
   },
   rowText: { flex: 1, gap: 2 },
-  rowTitle: { color: colors.text, fontSize: 14, fontWeight: '600' },
-  rowMeta: { color: colors.muted, fontSize: 11, fontVariant: ['tabular-nums'] },
+  rowEnd: { alignItems: 'flex-end', gap: 2 },
+  name: { color: colors.text, fontSize: 15, fontWeight: '600' },
+  meta: {
+    color: colors.muted,
+    fontSize: 13,
+    lineHeight: 18,
+    fontVariant: ['tabular-nums'],
+  },
+  flag: { color: colors.warn, fontSize: 13, lineHeight: 18 },
+  size: { color: colors.text, fontSize: 14, fontVariant: ['tabular-nums'] },
+  hash: { color: colors.faint, fontSize: 12, fontVariant: ['tabular-nums'] },
 });

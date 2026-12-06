@@ -1,7 +1,11 @@
 import React from 'react';
 import { StyleSheet, Text, View } from 'react-native';
-import { colors, radius, spacing } from '../theme';
+import { colors, spacing } from '../theme';
 
+/**
+ * A page section: a plain heading with an optional note on the right, separated from the
+ * section above by a hairline. There is no box around it.
+ */
 export function Card({
   title,
   badge,
@@ -12,10 +16,10 @@ export function Card({
   children: React.ReactNode;
 }) {
   return (
-    <View style={styles.card}>
+    <View style={styles.section}>
       <View style={styles.header}>
         <Text style={styles.title}>{title}</Text>
-        {badge ? <Text style={styles.badge}>{badge}</Text> : null}
+        {badge ? <Text style={styles.note}>{badge}</Text> : null}
       </View>
       {children}
     </View>
@@ -34,7 +38,11 @@ export function Row({
   return (
     <View style={styles.row}>
       <Text style={styles.rowLabel}>{label}</Text>
-      <Text style={[styles.rowValue, mono && styles.mono]} numberOfLines={1}>
+      <Text
+        style={[styles.rowValue, mono && styles.numeric]}
+        numberOfLines={1}
+        selectable
+      >
         {value}
       </Text>
     </View>
@@ -42,47 +50,36 @@ export function Row({
 }
 
 const styles = StyleSheet.create({
-  card: {
-    backgroundColor: colors.card,
-    borderColor: colors.border,
-    borderWidth: 1,
-    borderRadius: radius.lg,
-    padding: spacing.lg,
+  section: {
+    paddingVertical: spacing.xl,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: colors.border,
     gap: spacing.md,
   },
   header: {
     flexDirection: 'row',
-    alignItems: 'center',
+    alignItems: 'baseline',
     justifyContent: 'space-between',
+    gap: spacing.md,
   },
   title: {
     color: colors.text,
-    fontSize: 13,
+    fontSize: 19,
     fontWeight: '700',
-    letterSpacing: 1.2,
-    textTransform: 'uppercase',
+    letterSpacing: -0.3,
   },
-  badge: {
-    color: colors.muted,
-    fontSize: 11,
-    fontWeight: '600',
-    backgroundColor: colors.cardRaised,
-    paddingHorizontal: spacing.sm,
-    paddingVertical: 2,
-    borderRadius: radius.pill,
-    overflow: 'hidden',
-  },
+  note: { color: colors.muted, fontSize: 13, flexShrink: 1, textAlign: 'right' },
   row: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     gap: spacing.md,
   },
-  rowLabel: { color: colors.muted, fontSize: 13 },
+  rowLabel: { color: colors.muted, fontSize: 14 },
   rowValue: {
     color: colors.text,
-    fontSize: 13,
+    fontSize: 14,
     flexShrink: 1,
     textAlign: 'right',
   },
-  mono: { fontVariant: ['tabular-nums'], fontFamily: undefined },
+  numeric: { fontVariant: ['tabular-nums'] },
 });

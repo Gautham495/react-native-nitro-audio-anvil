@@ -46,7 +46,7 @@ export function UploadCard({
     setBytes(0);
     setUrl(null);
     log(
-      `archive upload ${id} → ${basename(target.path)} (${formatBytes(target.sizeBytes)})`
+      `archive upload ${id}: ${basename(target.path)} (${formatBytes(target.sizeBytes)})`
     );
 
     const fileName = target.path.split('/').pop() ?? `${id}.aac`;
@@ -66,7 +66,7 @@ export function UploadCard({
       setUrl(result.url);
       setStatus('done');
       onUploaded(result.url);
-      log(`archive uploaded → ${result.url}`);
+      log(`archive uploaded: ${result.url}`);
     } catch (error) {
       setStatus('error');
       log(`archive upload failed: ${String(error)}`);
@@ -88,27 +88,27 @@ export function UploadCard({
         : colors.upload;
 
   return (
-    <Card title="Archive upload" badge="single concatenated file → R2">
+    <Card title="Upload the whole recording" badge={STATUS_LABEL[status]}>
       <Text style={styles.file} numberOfLines={1}>
         {target
-          ? `${basename(target.path)} · ${formatBytes(target.sizeBytes)}`
-          : 'Concatenate a finished recording to get a target'}
+          ? `${basename(target.path)}, ${formatBytes(target.sizeBytes)}`
+          : 'Stop a recording and join it into one file first. It will show up here.'}
       </Text>
       <ProgressBar fraction={fraction} color={barColor} />
       <View style={styles.meta}>
-        <Text style={styles.metaText}>{STATUS_LABEL[status]}</Text>
         <Text style={styles.metaText}>
           {status === 'uploading' && target
-            ? `${formatBytes(bytes)} / ${formatBytes(target.sizeBytes)}`
-            : `${Math.round(fraction * 100)}%`}
+            ? `${formatBytes(bytes)} of ${formatBytes(target.sizeBytes)}`
+            : ''}
         </Text>
+        <Text style={styles.metaText}>{Math.round(fraction * 100)}%</Text>
       </View>
       <ButtonRow>
         {status === 'uploading' ? (
-          <Button title="Cancel" variant="danger" onPress={cancel} />
+          <Button title="Cancel upload" variant="danger" onPress={cancel} />
         ) : (
           <Button
-            title={status === 'done' ? 'Upload again' : 'Upload archive'}
+            title={status === 'done' ? 'Upload again' : 'Upload'}
             variant="upload"
             onPress={start}
             disabled={!target}
@@ -116,7 +116,7 @@ export function UploadCard({
         )}
       </ButtonRow>
       {url ? (
-        <Text style={styles.url} numberOfLines={2}>
+        <Text style={styles.url} numberOfLines={2} selectable>
           {url}
         </Text>
       ) : null}
@@ -125,14 +125,14 @@ export function UploadCard({
 }
 
 const STATUS_LABEL: Record<Status, string> = {
-  idle: 'Ready',
-  uploading: 'Uploading…',
+  idle: 'One file',
+  uploading: 'Uploading',
   done: 'Uploaded',
-  error: 'Failed',
+  error: 'Upload failed',
 };
 
 const styles = StyleSheet.create({
-  file: { color: colors.text, fontSize: 14, fontWeight: '600' },
+  file: { color: colors.muted, fontSize: 15, lineHeight: 21 },
   meta: {
     flexDirection: 'row',
     justifyContent: 'space-between',
@@ -140,8 +140,8 @@ const styles = StyleSheet.create({
   },
   metaText: {
     color: colors.muted,
-    fontSize: 12,
+    fontSize: 13,
     fontVariant: ['tabular-nums'],
   },
-  url: { color: colors.faint, fontSize: 11 },
+  url: { color: colors.muted, fontSize: 13, lineHeight: 18 },
 });

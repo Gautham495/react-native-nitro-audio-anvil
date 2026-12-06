@@ -25,6 +25,11 @@ export interface HlsSyncEvent {
  *
  * On segment success we call `markSegmentUploaded` — the sentinel makes
  * `retryPendingUploads` skip it on next launch.
+ *
+ * The returned function stops listening for new files but lets uploads that are already
+ * queued finish. `recorder.stop()` emits the last segment and the sealed manifest
+ * (`#EXT-X-ENDLIST`) just before it resolves; dropping those would leave the copy on the
+ * bucket looking like a live stream that never ends.
  */
 export function attachHlsSync(
   recorder: AnvilRecorder,
@@ -33,13 +38,12 @@ export function attachHlsSync(
   const recordingId = recorder.recordingId;
   const queue: Array<() => Promise<void>> = [];
   let draining = false;
-  let stopped = false;
 
   const drain = async () => {
     if (draining) return;
     draining = true;
     try {
-      while (queue.length > 0 && !stopped) {
+      while (queue.length > 0) {
         const job = queue.shift()!;
         try {
           await job();
@@ -106,7 +110,6 @@ export function attachHlsSync(
   );
 
   return () => {
-    stopped = true;
     segmentSub.remove();
     manifestSub.remove();
   };
