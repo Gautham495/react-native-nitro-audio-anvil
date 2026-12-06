@@ -16,7 +16,7 @@
 > - We started on `expo-audio`, and it served its purpose: it got us recording in an afternoon, and for short clips it is exactly the right tool. Then a customer took an incoming call 40 minutes into a recording. The encoder was torn down mid-write, the `.m4a` never got its index written, and the file was unrecoverable. Nobody did anything wrong — a container that needs a finalize step is simply the wrong shape for a recording that can be interrupted at any second.
 > - **Losing an audio file is worse than most other failures**, because there is no retry. The customer already spoke. The moment is gone. If we lose the bytes, we lose the meeting — and with it any transcript, summary, action item or downstream analysis that depended on it. Everything else in a recording pipeline (transcription, upload, storage) can be retried. The recording itself cannot.
 > - Anvil is built with **fault tolerance as the first design constraint, not a nice-to-have**. There is no container index and no finalize step: PCM is encoded frame-by-frame into **ADTS AAC-LC**, whose frames are self-describing — every frame carries its own header. A `.aac` file is a valid, playable file at every instant, not just at `stop()`. Segments are rotated every `segmentDurationMs` and `fsync`ed twice a second. A **live HLS manifest** is rewritten (tmp + rename + directory `fsync`) after every segment, so a call, a crash or a power cut costs you at most half a second of audio — never a file. On next launch, `discoverOrphanedRecordings()` walks the folder, validates every referenced segment as parseable ADTS, salvages any trailing unreferenced segment, and hands back a `RecoveredRecording` you can **resume**, **finalize** or **discard**.
-> - Because the format is HLS out of the box, the same segments that survive crashes also **stream live to R2 (or any object store) during recording**. A per-segment sync agent PUTs each `.aac` and rewrites `manifest.m3u8` as it lands; anyone with the manifest URL can play the recording live in `hls.js`, `react-native-video` or AVPlayer while you're still capturing.
+> - Because the format is HLS out of the box, the same segments that survive crashes also **stream live to R2 (or any object store) during recording**. A per-segment sync agent PUTs each `.aac` and rewrites `manifest.m3u8` as it lands; anyone with the manifest URL can play the recording live in `hls.js`, `react-native-video` or AVPlayer while you're still capturing — including while the phone is locked in someone's pocket, which has its own rules (see [Streaming from the background](#-streaming-from-the-background)).
 >
 > **What you get out of the box:**
 >
@@ -38,8 +38,8 @@
 > **What this library does NOT do** (by design):
 >
 > - **No transcription, no VAD, no speaker embedding, no summarization.** The `PCMChunk` and `SpeakerWindow` streams hand you the bytes; you pick the model and where it runs (cloud, on-device with ExecuTorch, whatever).
-> - **No upload transport.** Anvil emits `addSegmentCompletedListener` and `addManifestUpdatedListener` events with the file paths; you write the HTTP layer (a Cloudflare Worker + presigned R2 PUT URLs is ~40 lines — the example ships one). Anvil owns the disk; JS owns the network.
-> - **No playback.** Any HLS player works — the example uses `react-native-video`'s hook API (`useVideoPlayer` + `VideoView`). Individual `.aac` segments play in VLC, ffmpeg, browsers or anything that speaks `audio/aac`; concatenated archives play everywhere.
+> - **No upload transport.** Anvil emits `addSegmentCompletedListener` and `addManifestUpdatedListener` events with the file paths; you write the HTTP layer. The example's [`hlsSyncAgent.ts`](./example/src/hlsSyncAgent.ts) and [`uploaderBridge.ts`](./example/src/uploaderBridge.ts) are a working reference, and the presigning route is shown [below](#the-backend-route). Anvil owns the disk; JS owns the network.
+> - **No playback.** Any HLS player works — the example hands you a link that opens the stream in the `hls.js` web player, and `react-native-video` or AVPlayer take the same manifest URL. Individual `.aac` segments play in VLC, ffmpeg, browsers or anything that speaks `audio/aac`; concatenated archives play everywhere.
 >
 > If your app needs to record something long, on the same device that can be interrupted at any second, and you cannot afford to lose it — this is the recorder. If you also need to stream it live to an object store while it's happening, this is that too.
 
@@ -88,14 +88,14 @@ cd ios && pod install
   </tr>
 </table>
 
-The example app records with Anvil, streams each segment live to Cloudflare R2 via a Worker that mints presigned PUT URLs, and plays the resulting HLS stream back with [react-native-video](https://github.com/TheWidlarzGroup/react-native-video) — the whole capture → stream → play flow, live, while you're still recording.
+The example app records with Anvil, streams each segment live to Cloudflare R2 via a Worker that mints presigned PUT URLs, and shows a **Listen** section with a link you can copy, share or open: it plays the stream in the [hls.js](https://github.com/video-dev/hls.js) web player while you're still recording.
 
 > [!NOTE]
 >
-> The example streams to my R2 bucket via a public Worker at `https://api.gauthamvijay.com`, and serves the manifest back from `https://hls-streaming.gauthamvijay.com/<recordingId>/manifest.m3u8`, so you can run it end-to-end without setting up any backend. Uploaded recordings are deleted after 3 days.
+> The example streams to my R2 bucket via a public Worker, and serves the manifest back from `https://hls-streaming.gauthamvijay.com/<recordingId>/manifest.m3u8`, so you can run it end-to-end without setting up any backend. Uploaded recordings are deleted after 3 days.
 >
 > ```tsx
-> const BASE_URL = 'https://api.gauthamvijay.com';
+> const BASE_URL = 'https://api.gauthamvijay.com/r2-uploader';
 > const HLS_PUT_URL = `${BASE_URL}/hls-put-url`;
 > const HLS_PUBLIC_BASE = 'https://hls-streaming.gauthamvijay.com';
 > ```
@@ -144,18 +144,18 @@ Every real-world quirk we have hit — background reactivation permanent-fail on
 
 Every design decision in Anvil starts from the question "what happens if the process disappears right now?" Here is the answer for each failure mode:
 
-| Failure                                                 | What Anvil does                                                                                                                                                            | What you get back                                                           |
-| ------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
-| Incoming phone call                                     | iOS `AVAudioSession.interruptionNotification` / Android audio focus loss → current segment is finalized (encoded, `fsync`ed, manifest updated) before the OS takes the mic | An `interruption` event with a valid `.aac` path, then optional auto-resume |
-| Another app takes the mic (WhatsApp, Voice Memos, Siri) | Segment finalized before the OS reassigns the mic; when the other app releases it, native retries with exponential backoff until it succeeds or gives up                   | Recording resumes seamlessly when the other app is done                     |
-| Bluetooth headset connect / disconnect                  | Route change → current segment finalized so no file mixes two input devices                                                                                                | A `routeChange` event and a fresh segment for the new device                |
-| App backgrounded / screen locked                        | iOS `audio` background mode / Android microphone foreground service keeps the capture running                                                                              | Recording continues; timer keeps advancing; segments keep landing           |
-| Interruption ends while app is backgrounded             | Both platforms have OS bugs blocking background auto-resume (documented). Native emits a "deferred" error; JS wires a foreground listener to retry on return               | Recording resumes the moment the user opens the app                         |
-| App force-quit                                          | Whatever was `fsync`ed is on disk. Every ADTS frame that made it is self-describing and playable. Discovery salvages any trailing unreferenced segment.                    | Every segment written, up to the last 500 ms                                |
-| Process crash / OOM kill                                | Same as force-quit — nothing to finalize, nothing to lose except the last 500 ms                                                                                           | Same as above                                                               |
-| Device reboot / battery dies                            | Same as force-quit                                                                                                                                                         | Same as above                                                               |
-| Streaming upload fails mid-recording                    | JS-owned sync agent handles retries with its own policy. Anvil records success via `.uploaded` sentinels; `retryPendingUploads` returns what didn't confirm                | The queue you drain on next launch                                          |
-| Free space low                                          | Warning event on `start()` and every rotation, before it becomes an error                                                                                                  | Time to prompt the user or rotate off the device                            |
+| Failure                                                 | What Anvil does                                                                                                                                                                                                                    | What you get back                                                           |
+| ------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
+| Incoming phone call                                     | iOS `AVAudioSession.interruptionNotification` / Android audio focus loss → current segment is finalized (encoded, `fsync`ed, manifest updated) before the OS takes the mic                                                         | An `interruption` event with a valid `.aac` path, then optional auto-resume |
+| Another app takes the mic (WhatsApp, Voice Memos, Siri) | Segment finalized before the OS reassigns the mic; when the other app releases it, native retries with exponential backoff until it succeeds or gives up                                                                           | Recording resumes seamlessly when the other app is done                     |
+| Bluetooth headset connect / disconnect                  | Route change → current segment finalized so no file mixes two input devices                                                                                                                                                        | A `routeChange` event and a fresh segment for the new device                |
+| App backgrounded / screen locked                        | iOS `audio` background mode / Android microphone foreground service keeps the capture running                                                                                                                                      | Recording continues; timer keeps advancing; segments keep landing           |
+| Interruption ends while app is backgrounded             | Both platforms have OS bugs blocking background auto-resume (documented). Native emits a "deferred" error; JS wires a foreground listener to retry on return                                                                       | Recording resumes the moment the user opens the app                         |
+| App force-quit                                          | Whatever was `fsync`ed is on disk. Every ADTS frame that made it is self-describing and playable. Discovery salvages any trailing unreferenced segment.                                                                            | Every segment written, up to the last 500 ms                                |
+| Process crash / OOM kill                                | Same as force-quit — nothing to finalize, nothing to lose except the last 500 ms                                                                                                                                                   | Same as above                                                               |
+| Device reboot / battery dies                            | Same as force-quit                                                                                                                                                                                                                 | Same as above                                                               |
+| Streaming upload fails mid-recording                    | JS-owned sync agent handles retries with its own policy (see [Streaming from the background](#-streaming-from-the-background)). Anvil records success via `.uploaded` sentinels; `retryPendingUploads` returns what didn't confirm | The queue you drain on next launch                                          |
+| Free space low                                          | Warning event on `start()` and every rotation, before it becomes an error                                                                                                                                                          | Time to prompt the user or rotate off the device                            |
 
 There is no moov atom, no encoder state, no finalize step to skip. Every ADTS frame is self-describing; the manifest is rewritten atomically; the file on disk is always a valid AAC/HLS artifact, at every instant.
 
@@ -275,9 +275,9 @@ recorder.addSegmentCompletedListener((segment) => {
   // segment.filePath, segment.filename, segment.index, segment.durationMs, …
   syncAgent.enqueue(segment); // your R2/S3 uploader; the example ships one
 });
-recorder.addManifestUpdatedListener((m) => {
-  // m.manifestPath, m.segmentCount — fires after every atomic manifest rewrite
-  syncAgent.enqueueManifest(m);
+recorder.addManifestUpdatedListener((manifestPath) => {
+  // absolute path of manifest.m3u8 — fires after every atomic manifest rewrite
+  syncAgent.enqueueManifest(manifestPath);
 });
 recorder.addErrorListener((error) => log.error(error.code, error.message));
 
@@ -335,62 +335,254 @@ Independent of recorder recovery — if you were streaming segments to R2, some 
 const pending = await Anvil.retryPendingUploads(outputDirectory);
 for (const p of pending) {
   await putHlsFile(p.recordingId, p.filename, p.filePath);
-  await Anvil.markSegmentUploaded(p.filePath);
+  if (p.kind === 'segment') {
+    await Anvil.markSegmentUploaded(outputDirectory, p.recordingId, p.filename);
+  }
 }
 ```
 
-`.uploaded` sentinels next to each `.aac` and `manifest.m3u8` are the source of truth for what has confirmed shipped. Run this on launch alongside `discoverOrphanedRecordings`.
+`.uploaded` sentinels next to each `.aac` are the source of truth for what has confirmed shipped. Run this on launch alongside `discoverOrphanedRecordings`. While a recorder is live, use the shorter `recorder.markSegmentUploaded(filename)` instead.
 
 ---
 
 ## 🎙️ Record → Stream → Play, all live
 
-Anvil produces HLS out of the box, so the "upload after recording" step disappears entirely — segments stream to your CDN as they finalize, and anyone with the manifest URL can play them back live. The example app wires it like this:
+Anvil produces HLS out of the box, so the "upload after recording" step disappears entirely — segments stream to your CDN as they finalize, and anyone with the manifest URL can play them back live.
+
+There are two requests per file: one to your API for a presigned PUT URL, and the PUT itself. The simplest working version does both when the event fires:
 
 ```ts
-// 1) Attach a per-segment sync agent that PUTs to R2 (or any object store)
-recorder.addSegmentCompletedListener(async (segment) => {
+import ReactNativeBlobUtil from 'react-native-blob-util';
+
+const contentTypeFor = (filename: string) =>
+  filename.endsWith('.m3u8') ? 'application/vnd.apple.mpegurl' : 'audio/aac';
+
+async function putHlsFile(
+  recordingId: string,
+  filename: string,
+  filePath: string
+) {
+  const contentType = contentTypeFor(filename);
+
   const { url } = await fetch(`${BASE_URL}/hls-put-url`, {
     method: 'POST',
-    body: JSON.stringify({
-      recordingId,
-      filename: segment.filename,
-      contentType: 'audio/aac',
-    }),
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ recordingId, filename, contentType }),
   }).then((r) => r.json());
-  await fetch(url, {
-    method: 'PUT',
-    body: await readAsBinary(segment.filePath),
-    headers: { 'Content-Type': 'audio/aac' },
+
+  // Streams from disk — the audio never crosses the JS heap.
+  const response = await ReactNativeBlobUtil.fetch(
+    'PUT',
+    url,
+    { 'Content-Type': contentType }, // must match what the URL was signed with
+    ReactNativeBlobUtil.wrap(filePath.replace(/^file:\/\//, ''))
+  );
+  const status = response.info().status;
+  if (status < 200 || status >= 300)
+    throw new Error(`PUT ${filename} → ${status}`);
+}
+
+// One queue per recording. A player only sees a segment once the manifest that
+// references it has landed, so order matters: segment first, then manifest.
+let queue = Promise.resolve();
+const enqueue = (job: () => Promise<void>) => {
+  queue = queue.then(job).catch((e) => console.log('[hls-sync]', e));
+};
+
+recorder.addSegmentCompletedListener((segment) => {
+  enqueue(async () => {
+    await putHlsFile(recordingId, segment.filename, segment.filePath);
+    await recorder.markSegmentUploaded(segment.filename);
   });
-  await Anvil.markSegmentUploaded(segment.filePath);
 });
 
-recorder.addManifestUpdatedListener(async (m) => {
-  const { url } = await fetch(`${BASE_URL}/hls-put-url`, {
-    method: 'POST',
-    body: JSON.stringify({
-      recordingId,
-      filename: 'manifest.m3u8',
-      contentType: 'application/vnd.apple.mpegurl',
-    }),
-  }).then((r) => r.json());
-  await fetch(url, {
-    method: 'PUT',
-    body: await readAsText(m.manifestPath),
-    headers: { 'Content-Type': 'application/vnd.apple.mpegurl' },
-  });
-  await Anvil.markSegmentUploaded(m.manifestPath);
+recorder.addManifestUpdatedListener((manifestPath) => {
+  enqueue(() => putHlsFile(recordingId, 'manifest.m3u8', manifestPath));
 });
 
-// 2) Live playback — react-native-video (or hls.js in a browser, or AVPlayer natively)
-const player = useVideoPlayer(`${HLS_PUBLIC_BASE}/${recordingId}/manifest.m3u8`);
-return <VideoView player={player} style={{ width: 320, height: 60 }} />;
+const listenUrl = `${HLS_PUBLIC_BASE}/${recordingId}/manifest.m3u8`;
 ```
 
-Backend endpoint is ~40 lines — the example ships both a Cloudflare Worker version (Hono + `aws4fetch`) and an Express version (AWS SDK v3). See [`example/backend/`](./example/backend). The whole record-to-listener path is Nitro-native on device and thin HTTP on the wire.
+`recorder.stop()` emits the last segment and the sealed manifest (`#EXT-X-ENDLIST`) just before it resolves. Remove your listeners after `stop()`, but let the queue finish — otherwise the copy on the bucket looks like a live stream that never ends.
 
 For the archival case — one file at the end — call `Anvil.concatenate` after `stop()` and upload the resulting `.aac` via whatever multipart uploader you already use.
+
+### Listening
+
+Any HLS player takes `listenUrl`. To hand someone a link that plays in a browser with nothing to install, point the hls.js demo page at it:
+
+```ts
+const webPlayerUrl = `https://hlsjs.video-dev.org/demo/?src=${encodeURIComponent(listenUrl)}`;
+```
+
+A browser player fetches the manifest and segments from a different origin, so the bucket or domain you serve them from needs CORS for `GET` and `HEAD`. On R2:
+
+```json
+[
+  {
+    "AllowedOrigins": ["*"],
+    "AllowedMethods": ["GET", "HEAD"],
+    "AllowedHeaders": ["*"]
+  }
+]
+```
+
+Also make sure your CDN is not caching `manifest.m3u8` while the recording is live; a cached manifest is a stream that appears stuck. Native players (`react-native-video`, AVPlayer) need neither CORS nor the demo page.
+
+### 🌙 Streaming from the background
+
+The version above works with the app open. With the phone locked for an hour it is the first thing to become unreliable, and nothing on disk tells you — the recording is intact, only the listeners fall behind. These are the rules that keep the stream moving.
+
+**1. Sign URLs ahead of time.** Every file costing two round trips means every file depends on your API answering from a backgrounded app, on a cellular radio that has just woken up. But the names are known in advance: segments are `00000.aac`, `00001.aac`, … and the manifest key never changes. Sign a batch up front, keep it in memory, and top it up before it runs out:
+
+```ts
+const BATCH = 24; // 24 segments × 6 s ≈ 2.4 minutes of runway
+const LOW_WATER = 8;
+const segmentName = (i: number) => `${String(i).padStart(5, '0')}.aac`;
+
+class PresignPool {
+  private urls = new Map<string, { url: string; expiresAt: number }>();
+  private next = 0;
+  private refilling: Promise<void> | null = null;
+
+  constructor(private recordingId: string) {}
+
+  /** Call before recorder.start(). Pass the next segment index when resuming. */
+  async prime(firstSegmentIndex = 0) {
+    this.next = firstSegmentIndex;
+    await this.mint(['manifest.m3u8', ...this.take(BATCH)]);
+  }
+
+  /** `fresh` skips the pool — use it after a 403. */
+  async urlFor(filename: string, fresh = false) {
+    const hit = this.urls.get(filename);
+    if (fresh || !hit || hit.expiresAt < Date.now() + 60_000)
+      await this.mint([filename]);
+    this.refillIfLow();
+    return this.urls.get(filename)!.url;
+  }
+
+  /** Segment URLs are used once. The manifest URL is reused until it expires. */
+  done(filename: string) {
+    if (filename !== 'manifest.m3u8') this.urls.delete(filename);
+  }
+
+  private take(count: number) {
+    const names = Array.from({ length: count }, (_, i) =>
+      segmentName(this.next + i)
+    );
+    this.next += count;
+    return names;
+  }
+
+  private refillIfLow() {
+    if (this.refilling || this.urls.size - 1 >= LOW_WATER) return;
+    const names = this.take(BATCH);
+    this.refilling = this.mint(names)
+      .catch(() => {
+        this.next -= names.length;
+      }) // ask for the same names next time
+      .finally(() => {
+        this.refilling = null;
+      });
+  }
+
+  private async mint(filenames: string[]) {
+    const { urls, expiresInSeconds } = await fetch(`${BASE_URL}/hls-put-urls`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ recordingId: this.recordingId, filenames }),
+    }).then((r) => r.json());
+    const expiresAt = Date.now() + expiresInSeconds * 1000;
+    for (const [name, url] of Object.entries<string>(urls))
+      this.urls.set(name, { url, expiresAt });
+  }
+}
+```
+
+A segment now needs one request instead of two, and a slow or failed refill has minutes of slack before any listener notices.
+
+**2. PUT from inside your own process.** While Anvil is recording, your app is not suspended — the `audio` background mode (iOS) or the foreground service (Android) keeps it running, JS included. So an ordinary in-process request, like the `ReactNativeBlobUtil.fetch` above, is the right transport for segments. A background `URLSession` is the wrong one here: iOS hands those transfers to a system daemon that schedules them when it sees fit, which suits a large file that must survive your app being killed and does not suit a 50 KB chunk someone is waiting to hear.
+
+| What you are sending                      | Is the app running?                  | Use                                                                                                                                |
+| ----------------------------------------- | ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------- |
+| Live segments and manifest                | Yes — recording keeps it alive       | In-process PUT (`react-native-blob-util`, or any client on a standard session)                                                     |
+| The finished archive, or files after stop | Not guaranteed — it may be suspended | A background uploader such as [react-native-nitro-cloud-uploader](https://github.com/Gautham495/react-native-nitro-cloud-uploader) |
+
+**3. Retry the first failure immediately.** After a quiet stretch, the first request often goes out on a connection the network has already dropped and fails with "the network connection was lost". That is not a reason to wait: retry once straight away, then back off (400 ms, 1.2 s, 3.6 s). On a `403`, the URL has expired or was signed for different headers — ask for a fresh one with `pool.urlFor(filename, true)` rather than retrying the same URL. Other `4xx` responses will not improve with retries.
+
+**4. Send exactly the `Content-Type` that was signed.** It is part of the signature. `audio/aac` for segments, `application/vnd.apple.mpegurl` for the manifest, decided by filename on both the client and the server so the two cannot drift.
+
+**5. Log every hop.** One line each for presign, PUT and sentinel, with the filename, attempt number, status and elapsed time. When a stream stalls on someone's locked phone, those lines are the only evidence of which hop failed.
+
+**6. Test it the way it is used.** Launch from the home screen with no debugger attached (Xcode keeps an app alive that would otherwise be suspended), on cellular, lock the phone, and leave it for longer than your pool lasts. The simulator proves nothing here.
+
+On iOS, also read [Uploading from the lock screen](#uploading-from-the-lock-screen--data-protection): file protection is the other reason a PUT can fail only while locked.
+
+The example app keeps to the simple one-URL-per-file route so the flow is easy to read. Use the pool above for anything that records with the screen off.
+
+### The backend route
+
+One route signs a batch of PUT URLs for a recording. This is the Cloudflare Worker version (Hono + [`aws4fetch`](https://github.com/mhart/aws4fetch)); the single-file `/hls-put-url` route is the same thing for one filename.
+
+```ts
+const contentTypeFor = (filename: string) =>
+  filename.endsWith('.m3u8') ? 'application/vnd.apple.mpegurl' : 'audio/aac';
+
+// One path segment only, so a client cannot write outside its own folder.
+const isSafe = (s: string) =>
+  typeof s === 'string' &&
+  s.length > 0 &&
+  s.length <= 256 &&
+  s !== '.' &&
+  s !== '..' &&
+  !/[\/\\\0]/.test(s);
+
+app.post('/hls-put-urls', async (c) => {
+  const { recordingId, filenames } = await c.req.json<{
+    recordingId: string;
+    filenames: string[];
+  }>();
+
+  if (!recordingId || !Array.isArray(filenames) || filenames.length === 0) {
+    return c.json({ error: 'Missing recordingId or filenames[]' }, 400);
+  }
+  if (filenames.length > 64 || ![recordingId, ...filenames].every(isSafe)) {
+    return c.json({ error: 'Invalid recordingId or filenames' }, 400);
+  }
+
+  const aws = new AwsClient({
+    accessKeyId: c.env.R2_ACCESS_KEY_ID,
+    secretAccessKey: c.env.R2_SECRET_ACCESS_KEY,
+    region: 'auto',
+    service: 's3',
+  });
+  const expiresInSeconds = 3600;
+
+  const entries = await Promise.all(
+    filenames.map(async (filename) => {
+      const target = new URL(
+        `${c.env.R2_ENDPOINT}/${c.env.R2_STREAMING_BUCKET}/${recordingId}/${filename}`
+      );
+      target.searchParams.set('X-Amz-Expires', String(expiresInSeconds));
+      const signed = await aws.sign(target.toString(), {
+        method: 'PUT',
+        headers: { 'Content-Type': contentTypeFor(filename) },
+        aws: { signQuery: true },
+      });
+      return [filename, signed.url] as const;
+    })
+  );
+
+  return c.json({
+    recordingId,
+    urls: Object.fromEntries(entries),
+    expiresInSeconds,
+  });
+});
+```
+
+Put your own authentication in front of it, and check that the caller owns `recordingId`.
 
 ---
 
@@ -463,7 +655,7 @@ if (Platform.OS === 'android' && Platform.Version >= 33) {
 | `addPCMListener`              | every `streamChunkMs` while recording (raw pre-encode PCM)                                        |
 | `addSpeakerWindowListener`    | every `speakerWindowHopMs` once a full window exists                                              |
 | `addSegmentCompletedListener` | an ADTS `.aac` file was finalized; contains `filename`, `filePath`, `index`, `durationMs`         |
-| `addManifestUpdatedListener`  | `manifest.m3u8` was atomically rewritten (after every segment + on stop)                          |
+| `addManifestUpdatedListener`  | `manifest.m3u8` was atomically rewritten (after every segment + on stop); receives its file path  |
 | `addInterruptionListener`     | OS took / returned the mic (`call`, `muted`, `route`, `reset`, `focus`, `other`)                  |
 | `addRouteChangeListener`      | input device changed; segment rotated when the active input changed                               |
 | `addPermissionChangeListener` | mic permission differs from last check (checked on every start/resume)                            |
