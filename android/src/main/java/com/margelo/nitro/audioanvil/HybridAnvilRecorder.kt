@@ -4,13 +4,18 @@ import android.app.Application
 import android.content.Context
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Looper
 import android.os.Process
 import android.os.StatFs
 import androidx.annotation.Keep
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.ProcessLifecycleOwner
 import com.facebook.proguard.annotations.DoNotStrip
 import com.facebook.react.bridge.ReactApplicationContext
 import com.margelo.nitro.core.Promise
 import java.io.File
+import java.lang.ref.WeakReference
 
 /**
  * One recording. All mutable state lives on the recorder's `HandlerThread`; JS-facing
@@ -82,6 +87,25 @@ class HybridAnvilRecorder(
 
   private val resumeRetryDelaysMs: List<Long> = listOf(200L, 400L, 800L, 1600L, 3200L)
 
+  /**
+   * Set when an interruption begins under `onInterruption: 'resume'`; cleared when
+   * capture is running again or the recorder stops. While set, the app coming back to
+   * the foreground resumes the recording natively, so a missed or failed "ended" signal
+   * can never leave the recorder stuck in `interrupted`.
+   */
+  private var pendingForegroundResume: Boolean = false
+  /** One auto-resume chain at a time: "ended" and the app returning can both start one. */
+  private var resumeInFlight: Boolean = false
+  /**
+   * Interruptions in a row whose segment was under a second long. A recorder that is
+   * silenced again the moment it resumes (for example, Android refused the microphone
+   * service) would otherwise cycle through tiny segments; after three, background
+   * auto-resume stops until the app is visible again.
+   */
+  private var shortInterruptionStreak: Int = 0
+  private val mainHandler = Handler(Looper.getMainLooper())
+  private val foregroundObserver = ForegroundObserver(WeakReference(this))
+
   // MARK: - Spec properties
 
   override val recordingId: String get() = config.recordingId
@@ -95,6 +119,14 @@ class HybridAnvilRecorder(
     private set
 
   init {
+    mainHandler.post {
+      try {
+        ProcessLifecycleOwner.get().lifecycle.addObserver(foregroundObserver)
+      } catch (_: Throwable) {
+        // ProcessLifecycleOwner unavailable (its initializer was removed from the
+        // manifest): native resume-on-foreground is off, everything else still works.
+      }
+    }
     focus.onInterruptionBegan = { reason -> handler.post { handleInterruptionBegan(reason) } }
     focus.onInterruptionEnded = { shouldResume -> handler.post { handleInterruptionEnded(shouldResume) } }
     focus.onRouteChanged = { reason, name ->
@@ -165,18 +197,45 @@ class HybridAnvilRecorder(
     if (!folder.exists() && !folder.mkdirs()) {
       throw AnvilException(RecorderErrorCode.IO, "Cannot create ${folder.absolutePath}")
     }
-    if (config.keepAwakeInBackground) {
-      val notif = config.notification
+    val notif = if (config.keepAwakeInBackground) {
+      config.notification
         ?: throw AnvilException(RecorderErrorCode.STATE, "notification is required with keepAwakeInBackground")
-      AnvilRecordingService.start(context.applicationContext, notif.title, notif.text)
+    } else {
+      null
     }
-    if (pendingDiscontinuityForResume) {
-      manifestWriter.markDiscontinuity()
-      pendingDiscontinuityForResume = false
+    // Android refuses a microphone foreground service started from the background, and
+    // without it the mic is silenced as soon as the app leaves the screen. Refuse here,
+    // with a clear message, instead of recording silence.
+    if (notif != null && !appIsInForeground()) {
+      throw AnvilException(
+        RecorderErrorCode.STATE,
+        "start() must be called while the app is in the foreground: Android does not allow " +
+          "a microphone foreground service to start from the background"
+      )
     }
-    openSegment()
-    startCapture()
-    focus.acquire(capture.audioSessionId)
+    try {
+      if (pendingDiscontinuityForResume) {
+        manifestWriter.markDiscontinuity()
+        pendingDiscontinuityForResume = false
+      }
+      openSegment()
+      startCapture()
+      focus.acquire(capture.audioSessionId)
+      // The service starts last, once the mic is open. The app is visible here, so capture
+      // works without it for these few milliseconds, and nothing below can fail after the
+      // service has started: stopping a service right after startForegroundService(),
+      // before it reached startForeground(), crashes the app on Android 8+.
+      if (notif != null) {
+        AnvilRecordingService.start(context.applicationContext, notif.title, notif.text)
+      }
+    } catch (e: Exception) {
+      try { capture.stop() } catch (_: Exception) {}
+      focus.release()
+      discardOpenSegment()
+      try { encoder?.release() } catch (_: Exception) {}
+      encoder = null
+      throw e
+    }
     checkStorage()
     state = RecorderState.RECORDING
   }
@@ -200,13 +259,25 @@ class HybridAnvilRecorder(
       manifestWriter.markDiscontinuity()
     }
     openSegment()
-    startCapture()
+    try {
+      startCapture()
+    } catch (e: Exception) {
+      // Remove the empty file so a failed attempt leaves nothing behind in the folder.
+      discardOpenSegment()
+      throw e
+    }
     focus.acquire(capture.audioSessionId)
     state = RecorderState.RECORDING
+    pendingForegroundResume = false
   }
 
   private fun performStop(): List<RecordingSegment> {
     if (state == RecorderState.STOPPED) return segments
+    pendingForegroundResume = false
+    resumeInFlight = false
+    mainHandler.post {
+      try { ProcessLifecycleOwner.get().lifecycle.removeObserver(foregroundObserver) } catch (_: Throwable) {}
+    }
     capture.stop()
     focus.release()
     if (writer != null) {
@@ -264,6 +335,20 @@ class HybridAnvilRecorder(
     )
     nextSegmentIndex++
     currentSegmentPath = file.absolutePath
+  }
+
+  /**
+   * Undo `openSegment()` when capture could not start: nothing was written, so the file
+   * is removed and its index handed back. Used only before any frame was appended.
+   */
+  private fun discardOpenSegment() {
+    val current = writer ?: return
+    writer = null
+    currentSegmentPath = ""
+    current.abandon()
+    if (current.file.delete() || !current.file.exists()) {
+      nextSegmentIndex--
+    }
   }
 
   /**
@@ -376,17 +461,20 @@ class HybridAnvilRecorder(
   private fun handleInterruptionBegan(reason: AnvilInterruptionReason) {
     if (state != RecorderState.RECORDING) return
     capture.stop()
-    focus.release()
+    // Keep focus and its callbacks: they deliver the "ended" signal (see AnvilAudioFocus).
     writer?.wasInterrupted = true
     writer?.interruptionReason = reason
     lastInterruptionReason = reason
     var path = ""
     try {
-      path = closeSegment(flushStreams = true, flushEncoder = true).filePath
+      val closed = closeSegment(flushStreams = true, flushEncoder = true)
+      path = closed.filePath
+      shortInterruptionStreak = if (closed.durationMs < SHORT_SEGMENT_MS) shortInterruptionStreak + 1 else 0
     } catch (e: Exception) {
       emitError(RecorderErrorCode.IO, "Finalizing on interruption failed: ${e.message}")
     }
     state = RecorderState.INTERRUPTED
+    pendingForegroundResume = config.onInterruption == InterruptionPolicy.RESUME
     interruptionListeners.emit(
       AnvilInterruptionEvent(
         phase = AnvilInterruptionPhase.BEGAN,
@@ -411,22 +499,87 @@ class HybridAnvilRecorder(
       )
     )
     if (config.onInterruption != InterruptionPolicy.RESUME || !shouldResume) return
-    attemptResumeWithBackoff(0)
+    // With the microphone service running (started while the app was visible) a
+    // background restart of capture is allowed. Without it, the mic would only record
+    // silence until the app is back on screen, so wait for that.
+    val backgroundBlocked = !config.keepAwakeInBackground || shortInterruptionStreak >= SHORT_STREAK_LIMIT
+    if (backgroundBlocked && !appIsInForeground()) {
+      emitError(RecorderErrorCode.ENGINE, "Auto-resume deferred — bring app to foreground to continue")
+      return
+    }
+    startResumeChain()
+  }
+
+  /** Starts the backoff loop unless one is already running. */
+  private fun startResumeChain(initialDelayMs: Long = 0L) {
+    if (resumeInFlight) return
+    resumeInFlight = true
+    if (initialDelayMs > 0) {
+      handler.postDelayed({ attemptResumeWithBackoff(0) }, initialDelayMs)
+    } else {
+      attemptResumeWithBackoff(0)
+    }
   }
 
   private fun attemptResumeWithBackoff(attempt: Int) {
+    // Only an interruption is resumed automatically. If the user paused, stopped or
+    // resumed in the meantime, this chain is stale.
+    if (state != RecorderState.INTERRUPTED) {
+      resumeInFlight = false
+      return
+    }
     try {
       performResume()
+      resumeInFlight = false
     } catch (e: Exception) {
       if (attempt >= resumeRetryDelaysMs.size) {
-        emitError(
-          RecorderErrorCode.ENGINE,
-          "Auto-resume failed after ${resumeRetryDelaysMs.size} attempts: ${e.message}"
-        )
+        resumeInFlight = false
+        if (pendingForegroundResume && !appIsInForeground()) {
+          emitError(RecorderErrorCode.ENGINE, "Auto-resume deferred — bring app to foreground to continue")
+        } else {
+          emitError(
+            RecorderErrorCode.ENGINE,
+            "Auto-resume failed after ${resumeRetryDelaysMs.size} attempts: ${e.message}"
+          )
+        }
         return
       }
       val delay = resumeRetryDelaysMs[attempt]
       handler.postDelayed({ attemptResumeWithBackoff(attempt + 1) }, delay)
+    }
+  }
+
+  /** Called (on the recorder thread) each time the app comes to the foreground. */
+  internal fun onAppForegrounded() {
+    shortInterruptionStreak = 0
+    if (state != RecorderState.INTERRUPTED || !pendingForegroundResume) return
+    // During a call the mic belongs to the call; focus GAIN resumes us when it ends.
+    if (focus.isInCall()) return
+    // Let the OS finish handing the mic back before touching it.
+    startResumeChain(FOREGROUND_RESUME_SETTLE_MS)
+  }
+
+  /**
+   * `true` while the app is visible. `INITIALIZED` means the process lifecycle never
+   * started reporting (its initializer was removed); treat that as unknown and allow.
+   */
+  private fun appIsInForeground(): Boolean {
+    return try {
+      val current = ProcessLifecycleOwner.get().lifecycle.currentState
+      current == Lifecycle.State.INITIALIZED || current.isAtLeast(Lifecycle.State.STARTED)
+    } catch (_: Throwable) {
+      true
+    }
+  }
+
+  /** Holds the recorder weakly so a forgotten recorder is not kept alive by the process lifecycle. */
+  private class ForegroundObserver(
+    private val recorder: WeakReference<HybridAnvilRecorder>,
+  ) : LifecycleEventObserver {
+    override fun onStateChanged(source: androidx.lifecycle.LifecycleOwner, event: Lifecycle.Event) {
+      if (event != Lifecycle.Event.ON_START) return
+      val target = recorder.get() ?: return
+      target.handler.post { target.onAppForegrounded() }
     }
   }
 
@@ -522,5 +675,11 @@ class HybridAnvilRecorder(
 
   private fun emitError(code: RecorderErrorCode, message: String) {
     errorListeners.emit(RecorderError(code = code, message = message, timestampMs = totalDurationMs))
+  }
+
+  private companion object {
+    const val FOREGROUND_RESUME_SETTLE_MS = 300L
+    const val SHORT_SEGMENT_MS = 1000.0
+    const val SHORT_STREAK_LIMIT = 3
   }
 }

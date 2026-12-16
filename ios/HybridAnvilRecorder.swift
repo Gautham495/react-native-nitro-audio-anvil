@@ -43,6 +43,18 @@ final class HybridAnvilRecorder: HybridAnvilRecorderSpec {
   private let errorListeners = ListenerRegistry<RecorderError>()
   private let resumeRetryDelays: [TimeInterval] = [0.2, 0.4, 0.8, 1.6, 3.2]
 
+  /// Set when an interruption (or media-services reset) begins under
+  /// `onInterruption: 'resume'`; cleared once capture runs again or the recorder stops.
+  /// While set, the app becoming active resumes the recording natively. Apple does not
+  /// guarantee an interruption-ended notification, and a session cannot be reactivated
+  /// for recording from the background, so without this a recorder could sit in
+  /// `interrupted` until JS happened to call resume().
+  private var pendingForegroundResume = false
+  /// One auto-resume chain at a time: "ended", app activation and scene activation can
+  /// each start one.
+  private var resumeInFlight = false
+  private var activationObservers: [NSObjectProtocol] = []
+
   private lazy var chunker = PCMChunker(sampleRate: sampleRate, chunkMs: config.streamChunkMs) { [weak self] chunk in
     self?.pcmListeners.emit(chunk)
   }
@@ -97,6 +109,23 @@ final class HybridAnvilRecorder: HybridAnvilRecorderSpec {
       self?.handleRouteChanged(reason, inputName: name, inputChanged: changed)
     }
     session.onMediaServicesReset = { [weak self] in self?.handleMediaServicesReset() }
+
+    // App-level and scene-level activation both post; the state guard makes a second
+    // delivery a no-op. Registration is thread-safe; delivery hops onto `queue`.
+    var names: [Notification.Name] = [UIApplication.didBecomeActiveNotification]
+    if #available(iOS 13.0, *) {
+      names.append(UIScene.didActivateNotification)
+    }
+    activationObservers = names.map { name in
+      NotificationCenter.default.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
+        guard let self = self else { return }
+        self.queue.async { self.handleAppBecameActive() }
+      }
+    }
+  }
+
+  deinit {
+    activationObservers.forEach { NotificationCenter.default.removeObserver($0) }
   }
 
   // MARK: - Spec methods
@@ -196,14 +225,23 @@ final class HybridAnvilRecorder: HybridAnvilRecorderSpec {
       pendingDiscontinuityForResume = false
     }
     try openSegment()
-    try startEngine()
+    do {
+      try startEngine()
+    } catch {
+      discardOpenSegment()
+      throw error
+    }
     state = .recording
   }
 
   private func performPause() throws {
     guard state == .recording else { throw AnvilError(.state, "pause() is only valid while recording (now \(state))") }
-    engine?.stop()
-    try closeSegment(flushStreams: true, flushEncoder: true)
+    // Once the mic stops, iOS may suspend a backgrounded app at any moment; finish the
+    // segment (drain, fsync, manifest rewrite) before that can happen.
+    try AnvilBackgroundTime.run("anvil.pause") {
+      engine?.stop()
+      try closeSegment(flushStreams: true, flushEncoder: true)
+    }
     state = .paused
   }
 
@@ -217,12 +255,21 @@ final class HybridAnvilRecorder: HybridAnvilRecorderSpec {
       manifestWriter.markDiscontinuity()
     }
     try openSegment()
-    try startEngine()
+    do {
+      try startEngine()
+    } catch {
+      // Remove the empty file so a failed attempt leaves nothing behind in the folder.
+      discardOpenSegment()
+      throw error
+    }
     state = .recording
+    pendingForegroundResume = false
   }
 
   private func performStop() throws -> [RecordingSegment] {
     guard state != .stopped else { return segments }
+    pendingForegroundResume = false
+    resumeInFlight = false
     engine?.stop()
     engine = nil
     if writer != nil {
@@ -273,6 +320,19 @@ final class HybridAnvilRecorder: HybridAnvilRecorderSpec {
     )
     nextSegmentIndex += 1
     currentSegmentPath = url.path
+  }
+
+  /// Undo `openSegment()` when the engine could not start: nothing was written, so the
+  /// file is removed and its index handed back.
+  private func discardOpenSegment() {
+    guard let current = writer else { return }
+    writer = nil
+    currentSegmentPath = ""
+    current.abandon()
+    if (try? FileManager.default.removeItem(at: current.url)) != nil
+      || !FileManager.default.fileExists(atPath: current.url.path) {
+      nextSegmentIndex -= 1
+    }
   }
 
   /// Closes the current segment. `flushEncoder` drains the encoder's pending PCM
@@ -381,17 +441,20 @@ final class HybridAnvilRecorder: HybridAnvilRecorderSpec {
 
   private func handleInterruptionBegan(_ reason: AnvilInterruptionReason) {
     guard state == .recording else { return }
-    engine?.stop()
-    writer?.wasInterrupted = true
-    writer?.interruptionReason = reason
-    lastInterruptionReason = reason
     var path = ""
-    do {
-      path = try closeSegment(flushStreams: true, flushEncoder: true).filePath
-    } catch {
-      emitError(.io, "Finalizing on interruption failed: \(error.localizedDescription)")
+    AnvilBackgroundTime.run("anvil.interruption") {
+      engine?.stop()
+      writer?.wasInterrupted = true
+      writer?.interruptionReason = reason
+      lastInterruptionReason = reason
+      do {
+        path = try closeSegment(flushStreams: true, flushEncoder: true).filePath
+      } catch {
+        emitError(.io, "Finalizing on interruption failed: \(error.localizedDescription)")
+      }
     }
     state = .interrupted
+    pendingForegroundResume = config.onInterruption == .resume
     interruptionListeners.emit(AnvilInterruptionEvent(
       phase: .began, reason: reason, shouldResume: false, segmentPath: path, timestampMs: totalDurationMs
     ))
@@ -399,8 +462,8 @@ final class HybridAnvilRecorder: HybridAnvilRecorderSpec {
 
   /// Handles both AVAudioSession interruption-ended AND mediaServicesWereReset. The
   /// backoff loop and foreground gate are identical for the two flows — a media-services
-  /// reset also comes back to us as "the OS says you can try again", and the same iOS
-  /// bug (background reactivation permanently blocked after phone calls) applies.
+  /// reset also comes back to us as "the OS says you can try again", and the same rule
+  /// (recording can only be (re)started from the foreground) applies.
   private func handleInterruptionEnded(_ shouldResume: Bool) {
     guard state == .interrupted else { return }
 
@@ -414,9 +477,10 @@ final class HybridAnvilRecorder: HybridAnvilRecorderSpec {
 
     guard config.onInterruption == .resume, shouldResume else { return }
 
-    // Foreground check: iOS has a known bug where session activation fails permanently
-    // in the background after phone-call interruptions. Retrying doesn't help — only
-    // bringing the app foreground releases the lock.
+    // Foreground check: Apple only lets an app start recording while it is in the
+    // foreground. After an interruption the session must be activated again, and from
+    // the background that fails (typically with error 560557684, '!int'). Retrying there
+    // does not help; `pendingForegroundResume` resumes it when the app becomes active.
     DispatchQueue.main.async { [weak self] in
       guard let self = self else { return }
       let appState = UIApplication.shared.applicationState
@@ -426,16 +490,37 @@ final class HybridAnvilRecorder: HybridAnvilRecorderSpec {
           self.emitError(.engine, "Auto-resume deferred — bring app to foreground to continue")
           return
         }
-        self.attemptResumeWithBackoff(attempt: 0)
+        self.startResumeChain(after: 0)
       }
     }
   }
 
+  /// Starts the backoff loop unless one is already running.
+  private func startResumeChain(after delay: TimeInterval) {
+    guard !resumeInFlight else { return }
+    resumeInFlight = true
+    if delay > 0 {
+      queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+        self?.attemptResumeWithBackoff(attempt: 0)
+      }
+    } else {
+      attemptResumeWithBackoff(attempt: 0)
+    }
+  }
+
   private func attemptResumeWithBackoff(attempt: Int) {
+    // Only an interruption is resumed automatically. If the user paused, stopped or
+    // resumed in the meantime, this chain is stale.
+    guard state == .interrupted else {
+      resumeInFlight = false
+      return
+    }
     do {
       try performResume()
+      resumeInFlight = false
     } catch {
       guard attempt < resumeRetryDelays.count else {
+        resumeInFlight = false
         emitError(.engine, "Auto-resume failed after \(resumeRetryDelays.count) attempts: \(error.localizedDescription)")
         return
       }
@@ -446,6 +531,7 @@ final class HybridAnvilRecorder: HybridAnvilRecorderSpec {
           let appState = UIApplication.shared.applicationState
           self.queue.async {
             guard appState == .active else {
+              self.resumeInFlight = false
               self.emitError(.engine, "Auto-resume abandoned — app was backgrounded during retry")
               return
             }
@@ -454,6 +540,14 @@ final class HybridAnvilRecorder: HybridAnvilRecorderSpec {
         }
       }
     }
+  }
+
+  /// The app is active again. If an interruption left a resume pending (its "ended" never
+  /// arrived, or arrived while the app was in the background), resume now.
+  private func handleAppBecameActive() {
+    guard state == .interrupted, pendingForegroundResume else { return }
+    // Let the system finish handing the session back before activating it.
+    startResumeChain(after: 0.3)
   }
 
   private func handleRouteChanged(_ reason: RouteChangeReason, inputName: String, inputChanged: Bool) {
@@ -470,21 +564,30 @@ final class HybridAnvilRecorder: HybridAnvilRecorderSpec {
   /// + ended, then let the unified backoff resume take it from there.
   private func handleMediaServicesReset() {
     guard state == .recording else {
+      // Paused or interrupted: nothing to finalize, but the engine and the converter both
+      // belonged to the media server that died. Resume builds fresh ones.
       engine = nil
+      encoder = nil
       return
     }
-    engine?.stop()
-    engine = nil
-    writer?.wasInterrupted = true
-    writer?.interruptionReason = .reset
-    lastInterruptionReason = .reset
     var path = ""
-    do {
-      path = try closeSegment(flushStreams: true, flushEncoder: true).filePath
-    } catch {
-      emitError(.io, "Finalizing on media services reset failed: \(error.localizedDescription)")
+    AnvilBackgroundTime.run("anvil.media-reset") {
+      engine?.stop()
+      engine = nil
+      writer?.wasInterrupted = true
+      writer?.interruptionReason = .reset
+      lastInterruptionReason = .reset
+      do {
+        path = try closeSegment(flushStreams: true, flushEncoder: true).filePath
+      } catch {
+        emitError(.io, "Finalizing on media services reset failed: \(error.localizedDescription)")
+      }
+      // The converter belonged to the media server that just died. Apple's recovery
+      // steps say to discard such objects; a fresh one is built on resume.
+      encoder = nil
     }
     state = .interrupted
+    pendingForegroundResume = config.onInterruption == .resume
     interruptionListeners.emit(AnvilInterruptionEvent(phase: .began, reason: .reset, shouldResume: false, segmentPath: path, timestampMs: totalDurationMs))
     handleInterruptionEnded(true)
   }
@@ -515,19 +618,21 @@ final class HybridAnvilRecorder: HybridAnvilRecorderSpec {
   /// error. The unsealed manifest reflects the last successfully-finalized segment;
   /// discovery on next launch picks it up.
   private func fail(_ code: RecorderErrorCode, _ message: String) {
-    engine?.stop()
-    if let writer = writer {
-      self.writer = nil
-      currentSegmentPath = ""
-      chunker.flush()
-      speakerWindows.reset()
-      if let finished = try? writer.finalize() {
-        segments.append(finished)
-        segmentListeners.emit(finished)
-        try? manifestWriter.appendSegment(filename: finished.filename, durationMs: finished.durationMs)
-        manifestListeners.emit(manifestPath)
-      } else {
-        writer.abandon()
+    AnvilBackgroundTime.run("anvil.fail") {
+      engine?.stop()
+      if let writer = writer {
+        self.writer = nil
+        currentSegmentPath = ""
+        chunker.flush()
+        speakerWindows.reset()
+        if let finished = try? writer.finalize() {
+          segments.append(finished)
+          segmentListeners.emit(finished)
+          try? manifestWriter.appendSegment(filename: finished.filename, durationMs: finished.durationMs)
+          manifestListeners.emit(manifestPath)
+        } else {
+          writer.abandon()
+        }
       }
     }
     encoder = nil

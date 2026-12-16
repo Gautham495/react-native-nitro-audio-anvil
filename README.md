@@ -68,6 +68,25 @@ cd ios && pod install
 >   - Requires Android 7.0+ (API 24+)
 >   - See [OEM quirks](./oem-quirks.md) for per-brand walkthroughs (Xiaomi, Huawei, Oppo, Vivo, OnePlus, Samsung, and more)
 > - Tested on React Native 0.85+ with the New Architecture (required by Nitro Modules). PRs welcome for lower RN versions.
+> - Supported OS versions: iOS 15.1+ (iOS 26 and 27 included) and Android 7.0 (API 24) through Android 16 (API 36). Android 17's background audio rules are covered under [Permissions → Android](#android).
+
+### Upgrading to 3.0.0
+
+```bash
+yarn add react-native-nitro-audio-anvil@^3.0.0
+cd ios && pod install
+```
+
+**No JavaScript API changes.** Every method, config field and listener is the same as in 2.x; 3.0.0 is a native release. On Expo, run `npx expo prebuild --clean` after upgrading so the new manifest is merged.
+
+What changed:
+
+- **Android: the library manifest now declares the recording service.** 2.x shipped an empty `AndroidManifest.xml`, so `AnvilRecordingService` was never declared, no microphone foreground service ever started, and Android silenced recording as soon as the phone locked. See [Android](#android) for the manifest.
+- **Android: `start()` must be called while the app is in the foreground** (with `keepAwakeInBackground: true`). It now rejects with a clear error instead of starting a recording Android would silence. It also rejects if the service is missing from your merged manifest.
+- **Auto-resume after calls works on Android.** The interruption no longer gave up the audio focus that delivers the "ended" signal. Android 10+ also resumes when another app stops using the mic, and Android 12+ when a call hangs up.
+- **Native resume on foreground, both platforms.** A recording left interrupted resumes on its own when the app becomes active. The JS `AppState` pattern from 2.x is no longer needed (it still works if you keep it).
+- **iOS 27: the new audio-session lifecycle notifications** when built with Xcode 27, the legacy interruption notification otherwise. **iOS 26: high-quality AirPods recording** (`bluetoothHighQualityRecording`, falling back to the hands-free profile).
+- **iOS: segments finished after a pause or interruption are protected by a background task**, so a backgrounded app is not suspended halfway through the write.
 
 ---
 
@@ -148,9 +167,9 @@ Every design decision in Anvil starts from the question "what happens if the pro
 | ------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
 | Incoming phone call                                     | iOS `AVAudioSession.interruptionNotification` / Android audio focus loss → current segment is finalized (encoded, `fsync`ed, manifest updated) before the OS takes the mic                                                         | An `interruption` event with a valid `.aac` path, then optional auto-resume |
 | Another app takes the mic (WhatsApp, Voice Memos, Siri) | Segment finalized before the OS reassigns the mic; when the other app releases it, native retries with exponential backoff until it succeeds or gives up                                                                           | Recording resumes seamlessly when the other app is done                     |
-| Bluetooth headset connect / disconnect                  | Route change → current segment finalized so no file mixes two input devices                                                                                                                                                        | A `routeChange` event and a fresh segment for the new device                |
+| Bluetooth headset connect / disconnect                  | Route change → current segment finalized so no file mixes two input devices. On iOS 26+, supported AirPods record at full bandwidth (`bluetoothHighQualityRecording`), falling back to the hands-free profile elsewhere            | A `routeChange` event and a fresh segment for the new device                |
 | App backgrounded / screen locked                        | iOS `audio` background mode / Android microphone foreground service keeps the capture running                                                                                                                                      | Recording continues; timer keeps advancing; segments keep landing           |
-| Interruption ends while app is backgrounded             | Both platforms have OS bugs blocking background auto-resume (documented). Native emits a "deferred" error; JS wires a foreground listener to retry on return                                                                       | Recording resumes the moment the user opens the app                         |
+| Interruption ends while app is backgrounded             | iOS only lets an app (re)start recording in the foreground; Android only without the microphone service. Native emits a "deferred" error and resumes on its own when the app becomes active                                        | Recording resumes the moment the user opens the app                         |
 | App force-quit                                          | Whatever was `fsync`ed is on disk. Every ADTS frame that made it is self-describing and playable. Discovery salvages any trailing unreferenced segment.                                                                            | Every segment written, up to the last 500 ms                                |
 | Process crash / OOM kill                                | Same as force-quit — nothing to finalize, nothing to lose except the last 500 ms                                                                                                                                                   | Same as above                                                               |
 | Device reboot / battery dies                            | Same as force-quit                                                                                                                                                                                                                 | Same as above                                                               |
@@ -167,66 +186,43 @@ Real-world microphone interruptions are messier than the OS docs suggest. Anvil 
 
 **Native side (both platforms):**
 
-- On interruption begin: stop capture, finalize the current segment, emit `interruption` event with `phase: 'began'` and a valid `.aac` path for what was recorded up to that moment
-- On interruption end with the OS-provided `shouldResume` flag: check foreground state, then retry `resume()` with exponential backoff (5 attempts, ~6-9 seconds total) until it succeeds
-- If foreground check fails: emit an error with the message `"Auto-resume deferred — bring app to foreground to continue"` and stop trying. Retrying while backgrounded wastes CPU on iOS (Apple platform bug 560557684) and battery on Android (aggressive OEMs like Xiaomi kill background retries anyway).
+- On interruption begin: stop capture, finalize the current segment (under a background-task assertion on iOS, so a backgrounded app is not suspended halfway through the write), and emit an `interruption` event with `phase: 'began'` and a valid `.aac` path for what was recorded up to that moment. The recorder moves to `interrupted`.
+- On interruption end with the OS-provided `shouldResume` flag: retry `resume()` with exponential backoff (5 attempts, ~6 seconds in total) until it succeeds.
+- Where the end signal comes from:
+  - **iOS 27+:** the lifecycle notifications Apple introduced in iOS 27: `didBecomeInactiveNotification` (a system deactivation is the interruption) and `resumptionRecommendationNotification` (`.shouldResume` / `.shouldNotResume`). Used when the app is built with Xcode 27 or later.
+  - **iOS 26 and earlier** (or an app built with Xcode 26): the legacy `interruptionNotification` with `shouldResume`, which Apple deprecates from iOS 27. Anvil observes one set or the other, never both.
+  - **Android:** audio focus coming back (calls, most voice apps); on Android 10+, the microphone becoming free again when the other app stops recording (voice-note recorders that never took focus); and on Android 12+, the audio mode returning to normal when a phone or VoIP call hangs up (`OnModeChangedListener`), for dialers that never hand focus back.
+- **If the app is in the background when the interruption ends**, the resume is deferred: native emits an error with the message `"Auto-resume deferred — bring app to foreground to continue"`. Apple only lets an app start recording while it is in the foreground, and re-activating the session from the background fails (typically with error `560557684`, `'!int'`). On Android this applies only when `keepAwakeInBackground` is off; with the microphone service running, Anvil resumes in the background.
+- **Native resume on foreground:** whenever an interruption is pending under `onInterruption: 'resume'`, the app becoming active resumes the recording natively, after a 300 ms settle. This also covers the case Apple documents as possible: an interruption whose "ended" notification never arrives.
 
-**JS side (your app):**
-
-- Wire an `AppState` listener that watches for foreground transitions
-- On any transition to `'active'`, if the recorder is `paused` and a deferred-resume flag is set, call `recorder.resume()` explicitly with a 300 ms settle delay
-- The deferred flag is set by the `addErrorListener` when it sees the deferred / abandoned messages
-
-Here is the pattern:
+**JS side (your app):** nothing is required. The `interruption` and error events are there so the UI can show what happened. If you already wired the older `AppState` pattern below, it keeps working: a second `resume()` after native has already resumed rejects with a `state` error, which you can ignore.
 
 ```ts
-import { AppState } from 'react-native';
-
-const resumeDeferredRef = useRef(false);
-
-// Watch for the deferred signal from native.
+recorder.addInterruptionListener((e) => {
+  if (e.phase === 'began')
+    showBanner('Paused by another app; it resumes on its own');
+});
 recorder.addErrorListener((error) => {
-  if (
-    error.message?.includes('Auto-resume deferred') ||
-    error.message?.includes('Auto-resume abandoned')
-  ) {
-    resumeDeferredRef.current = true;
+  if (error.message?.includes('Auto-resume deferred')) {
+    showBanner('Open the app to continue recording');
   }
 });
-
-// When the user comes back to the app, retry.
-useEffect(() => {
-  const sub = AppState.addEventListener('change', async (state) => {
-    if (state !== 'active' || !resumeDeferredRef.current) return;
-    resumeDeferredRef.current = false;
-
-    // Let the OS finish handing focus back before hitting the mic.
-    await new Promise((r) => setTimeout(r, 300));
-
-    try {
-      await recorder.resume();
-    } catch (err: any) {
-      // Rare — surface a toast so the user can tap Resume manually.
-      console.log('resume failed:', err?.message);
-    }
-  });
-
-  return () => sub.remove();
-}, []);
 ```
+
+If you call `resume()` yourself, check for `recorder.state === 'interrupted'` (after an interruption) as well as `'paused'` (after your own `pause()`).
 
 **The end result** is that every real-world interruption scenario resolves cleanly:
 
 - Short interruptions (Siri, quick calls): instant auto-resume
 - Medium interruptions (WhatsApp voice notes): retry with backoff, resumes within a few seconds
-- Long interruptions with your app backgrounded: deferred, resumes the moment the user returns to your app
-- Uncooperative other apps holding the mic too long: 5 tries with backoff, then user taps Resume manually
+- Long interruptions with your app backgrounded: deferred, resumes natively the moment the user returns to your app
+- Uncooperative other apps holding the mic too long: 5 tries with backoff, then another round each time the app becomes active, or the user taps Resume
 
-The example app wires all of this. See [`example/src/App.tsx`](./example/src/App.tsx) for the reference implementation.
+The example app shows the events in its activity log. See [`example/src/App.tsx`](./example/src/App.tsx).
 
 > [!TIP]
 >
-> - **iOS-specific quirks** (background reactivation permanent-fail bug, CarPlay routing chaos, media services reset, AAC-LC bitrate ceiling at low sample rates) are documented in [ios-quirks.md](./ios-quirks.md). Read this before shipping on iOS.
+> - **iOS-specific quirks** (no reactivation from the background after an interruption, CarPlay routing chaos, media services reset, AAC-LC bitrate ceiling at low sample rates) are documented in [ios-quirks.md](./ios-quirks.md). Read this before shipping on iOS.
 > - **Android OEM quirks** (Xiaomi/HyperOS, Huawei, Oppo, Vivo, Realme, OnePlus, Samsung) may still kill your foreground service on screen-off despite everything the library does. This is a device-level setting the user has to change — see [oem-quirks.md](./oem-quirks.md) for a per-brand walkthrough, or link users to [dontkillmyapp.com](https://dontkillmyapp.com/) which stays up to date with each OEM's UI changes.
 > - **Something not working?** See [troubleshooting.md](./troubleshooting.md) for symptom-first debugging.
 
@@ -509,6 +505,8 @@ A segment now needs one request instead of two, and a slow or failed refill has 
 | Live segments and manifest                | Yes — recording keeps it alive       | In-process PUT (`react-native-blob-util`, or any client on a standard session)                                                     |
 | The finished archive, or files after stop | Not guaranteed — it may be suspended | A background uploader such as [react-native-nitro-cloud-uploader](https://github.com/Gautham495/react-native-nitro-cloud-uploader) |
 
+Keeping the two paths separate also keeps them from colliding. The manifest is rewritten under the same key after every segment; if each rewrite went through an uploader that tracks uploads by id, the next rewrite would be refused while the previous one was still in flight, and a stuck one would block the id until it finished.
+
 **3. Retry the first failure immediately.** After a quiet stretch, the first request often goes out on a connection the network has already dropped and fails with "the network connection was lost". That is not a reason to wait: retry once straight away, then back off (400 ms, 1.2 s, 3.6 s). On a `403`, the URL has expired or was signed for different headers — ask for a fresh one with `pool.urlFor(filename, true)` rather than retrying the same URL. Other `4xx` responses will not improve with retries.
 
 **4. Send exactly the `Content-Type` that was signed.** It is part of the signature. `audio/aac` for segments, `application/vnd.apple.mpegurl` for the manifest, decided by filename on both the client and the server so the two cannot drift.
@@ -609,12 +607,51 @@ The same rule applies to whatever uploads the files: `uploadTask(with:fromFile:)
 
 ### Android
 
-**Declared by the library and merged automatically:**
+**Declared by the library and merged automatically.** This is the library's own `android/src/main/AndroidManifest.xml` (3.0.0+); you do not copy it into your app:
+
+```xml
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+  <uses-permission android:name="android.permission.RECORD_AUDIO" />
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+  <uses-permission android:name="android.permission.WAKE_LOCK" />
+  <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+  <application>
+    <!--
+      Keeps the process alive and the microphone unsilenced while recording in the background.
+      Without this declaration startForegroundService() is a silent no-op: no notification, no
+      foreground service, and Android silences the AudioRecord as soon as the app leaves the
+      screen, which Anvil reports as an interruption.
+    -->
+    <service
+      android:name="com.margelo.nitro.audioanvil.AnvilRecordingService"
+      android:exported="false"
+      android:foregroundServiceType="microphone" />
+  </application>
+
+</manifest>
+```
+
+What each entry is for:
 
 - `RECORD_AUDIO` — microphone capture
 - `FOREGROUND_SERVICE` + `FOREGROUND_SERVICE_MICROPHONE` — background recording (`keepAwakeInBackground: true`)
 - `WAKE_LOCK` — keep the CPU awake while recording in the background
 - `POST_NOTIFICATIONS` — the foreground-service notification (Android 13+)
+- The `AnvilRecordingService` service itself, with `foregroundServiceType="microphone"`
+
+The service is what keeps the microphone working once your app leaves the screen. Since Android 11, a microphone opened by an app with no foreground service is silenced as soon as the app is backgrounded; Anvil sees the silence and reports it as an interruption, so the recording looks like it stopped when the phone locked.
+
+If the service is missing from your **merged** manifest — a manifest merge rule, a `tools:node="remove"`, or Expo's `android.blockedPermissions` stripping `FOREGROUND_SERVICE_MICROPHONE` — `recorder.start()` rejects with `AnvilRecordingService is not declared in the merged AndroidManifest` instead of starting a recording that will be silenced later. Two ways to confirm it is running while you record:
+
+- The "Recording" notification is visible.
+- `adb shell dumpsys activity services <your.package> | grep -A3 AnvilRecordingService` shows `isForeground=true`.
+
+> [!NOTE]
+>
+> Versions before 3.0.0 shipped an empty library manifest, so the service was never declared and background recording on Android stopped at the lock screen. Upgrade to 3.0.0 or later.
 
 **A typical app manifest that works out of the box with Anvil, a player and an uploader:**
 
@@ -642,7 +679,9 @@ if (Platform.OS === 'android' && Platform.Version >= 33) {
 }
 ```
 
-`keepAwakeInBackground: true` requires `notification` in the config and must be started while the app is in the foreground (Android 14+ rule).
+`keepAwakeInBackground: true` requires `notification` in the config and must be started while the app is in the foreground. `recorder.start()` checks this and rejects with `start() must be called while the app is in the foreground` rather than starting a recording Android would silence. Call it straight from the user's tap: anything awaited first (a network call, a permission prompt that lands after the user switched away) can leave the app in the background by the time it runs. If `start()` fails for any reason after the service was started, Anvil stops the service again, so no notification or wake lock is left behind.
+
+**Android 17 background audio.** Android 17 refuses `requestAudioFocus()` from the background unless the app is running a foreground service, and for apps targeting API 37 that service must have been started while the app was visible. Anvil requests focus on every `start()` and `resume()`. A service started from `start()` as above meets both rules. If focus still fails on Android 17, look for an `AudioHardening` line with your package name in logcat or `adb shell dumpsys audio`: `level: partial` means no foreground service was running, `level: full` means one was running but was started from the background. `adb shell cmd audio set-enable-hardening throw` turns the restrictions on for every app on a test device.
 
 **Aggressive Android OEMs** (Xiaomi/HyperOS, Huawei, Oppo, Vivo, Realme, older OnePlus) may still kill your foreground service on screen-off despite these permissions. See [OEM quirks](./oem-quirks.md) for per-brand user setup steps.
 

@@ -1,2 +1,22 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+  <uses-permission android:name="android.permission.RECORD_AUDIO" />
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+  <uses-permission android:name="android.permission.WAKE_LOCK" />
+  <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+  <application>
+    <!--
+      Keeps the process alive and the microphone unsilenced while recording in the background.
+      Without this declaration startForegroundService() is a silent no-op: no notification, no
+      foreground service, and Android silences the AudioRecord as soon as the app leaves the
+      screen, which Anvil reports as an interruption.
+    -->
+    <service
+      android:name="com.margelo.nitro.audioanvil.AnvilRecordingService"
+      android:exported="false"
+      android:foregroundServiceType="microphone" />
+  </application>
+
 </manifest>
