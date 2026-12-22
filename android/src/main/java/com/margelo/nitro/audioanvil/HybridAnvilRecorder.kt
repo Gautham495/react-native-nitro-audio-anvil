@@ -246,8 +246,78 @@ class HybridAnvilRecorder(
     }
     capture.stop()
     focus.release()
-    closeSegment(flushStreams = true, flushEncoder = true)
-    state = RecorderState.PAUSED
+    try {
+      closeSegment(flushStreams = true, flushEncoder = true)
+    } finally {
+      // Capture is stopped and the segment is closed or abandoned either way, so the
+      // recorder IS paused. Leaving it in RECORDING would reject pause and resume alike.
+      state = RecorderState.PAUSED
+    }
+  }
+
+  private fun performStop(): List<RecordingSegment> {
+    if (state == RecorderState.STOPPED) return segments
+    pendingForegroundResume = false
+    resumeInFlight = false
+    mainHandler.post {
+      try { ProcessLifecycleOwner.get().lifecycle.removeObserver(foregroundObserver) } catch (_: Throwable) {}
+    }
+    capture.stop()
+    focus.release()
+    var closeError: Exception? = null
+    if (writer != null) {
+      try {
+        closeSegment(flushStreams = true, flushEncoder = true)  // drains + releases encoder
+      } catch (e: Exception) {
+        closeError = e
+      }
+    }
+    try { encoder?.release() } catch (_: Exception) {}
+    encoder = null
+    // Always take the service down and end up stopped, whatever happened to the last segment.
+    if (config.keepAwakeInBackground) {
+      AnvilRecordingService.stop(context.applicationContext)
+    }
+    state = RecorderState.STOPPED
+    // The manifest stays unsealed on purpose: discovery can still salvage the tail.
+    closeError?.let { throw it }
+    manifestWriter.seal()
+    manifestListeners.emit(manifestPath)
+    return segments
+  }
+
+  private fun performRotate(routeChanged: Boolean): RecordingSegment {
+    if (state != RecorderState.RECORDING || writer == null) {
+      throw AnvilException(RecorderErrorCode.STATE, "rotateSegment() is only valid while recording")
+    }
+    writer!!.routeChanged = routeChanged
+    if (routeChanged) {
+      manifestWriter.markDiscontinuity()
+    }
+    try {
+      val finished = closeSegment(flushStreams = routeChanged, flushEncoder = false)
+      openSegment()
+      checkStorage()
+      return finished
+    } catch (e: Exception) {
+      // Without an open segment capture would keep running and the audio would be
+      // dropped while the state still says RECORDING. Stop capture and report it.
+      fail(RecorderErrorCode.IO, "Segment rotation failed: ${e.message}")
+      throw e
+    }
+  }
+
+  private fun handleRouteChanged(reason: RouteChangeReason, inputName: String) {
+    routeListeners.emit(
+      RouteChangeEvent(
+        reason = reason,
+        inputName = inputName,
+        inputChanged = true,
+        timestampMs = totalDurationMs,
+      )
+    )
+    if (state != RecorderState.RECORDING) return
+    runCatching { performRotate(routeChanged = true) }  // performRotate reports its own failure
   }
 
   private fun performResume() {
@@ -271,44 +341,8 @@ class HybridAnvilRecorder(
     pendingForegroundResume = false
   }
 
-  private fun performStop(): List<RecordingSegment> {
-    if (state == RecorderState.STOPPED) return segments
-    pendingForegroundResume = false
-    resumeInFlight = false
-    mainHandler.post {
-      try { ProcessLifecycleOwner.get().lifecycle.removeObserver(foregroundObserver) } catch (_: Throwable) {}
-    }
-    capture.stop()
-    focus.release()
-    if (writer != null) {
-      closeSegment(flushStreams = true, flushEncoder = true)  // drains + releases encoder
-    } else {
-      // No open segment but an encoder may still exist (e.g. stopped while paused).
-      try { encoder?.release() } catch (_: Exception) {}
-      encoder = null
-    }
-    manifestWriter.seal()
-    manifestListeners.emit(manifestPath)
-    if (config.keepAwakeInBackground) {
-      AnvilRecordingService.stop(context.applicationContext)
-    }
-    state = RecorderState.STOPPED
-    return segments
-  }
 
-  private fun performRotate(routeChanged: Boolean): RecordingSegment {
-    if (state != RecorderState.RECORDING || writer == null) {
-      throw AnvilException(RecorderErrorCode.STATE, "rotateSegment() is only valid while recording")
-    }
-    writer!!.routeChanged = routeChanged
-    if (routeChanged) {
-      manifestWriter.markDiscontinuity()
-    }
-    val finished = closeSegment(flushStreams = routeChanged, flushEncoder = false)
-    openSegment()
-    checkStorage()
-    return finished
-  }
+
 
   // MARK: - Segments
 
@@ -583,25 +617,7 @@ class HybridAnvilRecorder(
     }
   }
 
-  private fun handleRouteChanged(reason: RouteChangeReason, inputName: String) {
-    // Android's route callbacks don't tell us if the ACTIVE input actually swapped —
-    // they only fire on device connect/disconnect. We rotate on any input-side change,
-    // matching what a user would expect (segments never mix headphones + built-in mic).
-    routeListeners.emit(
-      RouteChangeEvent(
-        reason = reason,
-        inputName = inputName,
-        inputChanged = true,
-        timestampMs = totalDurationMs,
-      )
-    )
-    if (state != RecorderState.RECORDING) return
-    try {
-      performRotate(routeChanged = true)
-    } catch (e: Exception) {
-      fail(RecorderErrorCode.IO, "Segment rotation after route change failed: ${e.message}")
-    }
-  }
+ 
 
   // MARK: - Checks and failure
 

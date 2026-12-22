@@ -56,7 +56,7 @@ final class HybridAnvilFactory: HybridAnvilFactorySpec {
 
     for entry in parsed.entries {
       let url = folderURL.appendingPathComponent(entry.filename)
-      guard let scan = try AdtsFrameScanner.scan(url: url), scan.durationMs > 0 else { continue }
+       guard let scan = try? AdtsFrameScanner.scan(url: url), scan.durationMs > 0 else { continue }
       if manifestSampleRate == 0 { manifestSampleRate = scan.sampleRate }
       let segment = try FolderScanner.materializeSegment(
         url: url,

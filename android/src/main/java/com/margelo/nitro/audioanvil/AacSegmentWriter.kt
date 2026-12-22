@@ -62,6 +62,9 @@ internal class AacSegmentWriter(
   fun complete(): RecordingSegment {
     flush()
     output.close()
+    // The audio is already safe on disk; a checksum that cannot be computed must not
+    // fail the stop.
+    val sha = try { file.sha256Hex() } catch (_: Exception) { "" }
     return RecordingSegment(
       index = index.toDouble(),
       filename = file.name,
@@ -75,7 +78,7 @@ internal class AacSegmentWriter(
       wasInterrupted = wasInterrupted,
       interruptionReason = interruptionReason,
       routeChanged = routeChanged,
-      sha256 = file.sha256Hex(),
+      sha256 = sha,
     )
   }
 

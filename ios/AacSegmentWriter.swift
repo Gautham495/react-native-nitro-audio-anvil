@@ -18,6 +18,9 @@ final class AacSegmentWriter {
   private(set) var dataBytes = 0
   private(set) var pcmSamples = 0
   private var bytesSinceFlush = 0
+  /// Set once the handle is closed. Touching a closed FileHandle (even reading its
+  /// fileDescriptor) raises an Objective-C exception that Swift cannot catch.
+  private var closed = false
 
   init(url: URL, index: Int, sampleRate: Int, mediaStartMs: Double, fsyncIntervalMs: Double, aacBitrate: Int) throws {
     self.url = url
@@ -43,6 +46,7 @@ final class AacSegmentWriter {
   }
 
   func append(frame: AacEncoder.Frame) throws {
+    guard !closed else { throw AnvilError(.state, "\(url.lastPathComponent) is already closed") }
     _ = try handle.seekToEnd()
     try handle.write(contentsOf: frame.bytes)
     dataBytes += frame.bytes.count
@@ -55,6 +59,7 @@ final class AacSegmentWriter {
 
   /// `F_FULLFSYNC` on the segment file — actually pushes bytes to storage on iOS.
   func flush() throws {
+    guard !closed else { return }
     try handle.anvilFullSync()
     bytesSinceFlush = 0
   }
@@ -62,8 +67,11 @@ final class AacSegmentWriter {
   func finalize() throws -> RecordingSegment {
     try flush()
     try handle.close()
+    closed = true
     let filename = url.lastPathComponent
-    let sha = try url.anvilSHA256Hex()
+    // The audio is already safe on disk; a checksum that cannot be computed
+    // (for example the file was moved) must not fail the stop.
+    let sha = (try? url.anvilSHA256Hex()) ?? ""
     return RecordingSegment(
       index: Double(index),
       filename: filename,
@@ -84,7 +92,9 @@ final class AacSegmentWriter {
   /// Best-effort close when `finalize()` failed. Bytes up to the last flush stay
   /// playable; the file may end mid-frame but ADTS-aware decoders ignore the tail.
   func abandon() {
+    guard !closed else { return }
     try? flush()
     try? handle.close()
+    closed = true
   }
 }
