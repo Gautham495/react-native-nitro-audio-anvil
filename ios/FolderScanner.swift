@@ -25,7 +25,7 @@ enum FolderScanner {
 
     var recovered: [RecoveredRecording] = []
     for folder in subfolders {
-       if let rec = try? recoverFolder(folder) {
+      if let rec = try recoverFolder(folder) {
         recovered.append(rec)
       }
     }
@@ -209,7 +209,7 @@ enum FolderScanner {
       wasInterrupted: precededByDiscontinuity,
       interruptionReason: nil,
       routeChanged: false,
-      sha256: (try? url.anvilSHA256Hex()) ?? ""
+      sha256: try url.anvilSHA256Hex()
     )
   }
 }

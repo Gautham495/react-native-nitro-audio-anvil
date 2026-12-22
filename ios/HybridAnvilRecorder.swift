@@ -211,7 +211,11 @@ final class HybridAnvilRecorder: HybridAnvilRecorderSpec {
       withIntermediateDirectories: true,
       attributes: AnvilFileProtection.attributes
     )
+    // The folder may pre-exist (resume) with a stricter inherited class; new files inherit
+    // from it, so fix the folder too.
     AnvilFileProtection.apply(to: folderURL)
+    // Console.app breadcrumb: anything other than CompleteUntilFirstUserAuthentication /
+    // None here means closed segments are unreadable while the phone is locked.
     let protection = ((try? FileManager.default.attributesOfItem(atPath: folderURL.path))?[.protectionKey] as? FileProtectionType)?.rawValue ?? "unknown"
     print("🎙️ Anvil recording folder \(folderURL.lastPathComponent): data protection = \(protection)")
     try session.activate(preferredSampleRate: config.sampleRate)
@@ -220,13 +224,11 @@ final class HybridAnvilRecorder: HybridAnvilRecorderSpec {
       manifestWriter.markDiscontinuity()
       pendingDiscontinuityForResume = false
     }
+    try openSegment()
     do {
-      try openSegment()
       try startEngine()
     } catch {
-      // Nothing is recording: remove the empty file and hand the session back.
       discardOpenSegment()
-      session.deactivate()
       throw error
     }
     state = .recording
@@ -234,66 +236,13 @@ final class HybridAnvilRecorder: HybridAnvilRecorderSpec {
 
   private func performPause() throws {
     guard state == .recording else { throw AnvilError(.state, "pause() is only valid while recording (now \(state))") }
-    do {
-      try AnvilBackgroundTime.run("anvil.pause") {
-        engine?.stop()
-        try closeSegment(flushStreams: true, flushEncoder: true)
-      }
-    } catch {
-      // The mic is stopped and the segment is closed or abandoned either way, so the
-      // recorder IS paused. Leaving it in `recording` would reject pause and resume alike.
-      state = .paused
-      throw error
+    // Once the mic stops, iOS may suspend a backgrounded app at any moment; finish the
+    // segment (drain, fsync, manifest rewrite) before that can happen.
+    try AnvilBackgroundTime.run("anvil.pause") {
+      engine?.stop()
+      try closeSegment(flushStreams: true, flushEncoder: true)
     }
     state = .paused
-  }
-
-  private func performStop() throws -> [RecordingSegment] {
-    guard state != .stopped else { return segments }
-    pendingForegroundResume = false
-    resumeInFlight = false
-    engine?.stop()
-    engine = nil
-    var closeError: Error?
-    if writer != nil {
-      do { try closeSegment(flushStreams: true, flushEncoder: true) } catch { closeError = error }
-    }
-    encoder = nil   // ARC releases the AVAudioConverter; no reuse after stop.
-    // Always release the session and end up stopped, whatever happened to the last segment.
-    session.deactivate()
-    state = .stopped
-    if let closeError = closeError {
-      // The manifest stays unsealed on purpose: discovery can still salvage the tail.
-      throw closeError
-    }
-    try manifestWriter.seal()
-    manifestListeners.emit(manifestPath)
-    return segments
-  }
-
-  private func performRotate(routeChanged: Bool) throws -> RecordingSegment {
-    guard state == .recording, writer != nil else { throw AnvilError(.state, "rotateSegment() is only valid while recording") }
-    writer?.routeChanged = routeChanged
-    if routeChanged {
-      manifestWriter.markDiscontinuity()
-    }
-    do {
-      let finished = try closeSegment(flushStreams: routeChanged, flushEncoder: false)
-      try openSegment()
-      checkStorage()
-      return finished
-    } catch {
-      // Without an open segment the engine would keep running and the audio would be
-      // dropped while the state still says `recording`. Stop capture and report it.
-      fail(.io, "Segment rotation failed: \(error.localizedDescription)")
-      throw error
-    }
-  }
-
-  private func handleRouteChanged(_ reason: RouteChangeReason, inputName: String, inputChanged: Bool) {
-    routeListeners.emit(RouteChangeEvent(reason: reason, inputName: inputName, inputChanged: inputChanged, timestampMs: totalDurationMs))
-    guard inputChanged, state == .recording else { return }
-    _ = try? performRotate(routeChanged: true)   // performRotate reports its own failure
   }
 
   private func performResume() throws {
@@ -317,6 +266,34 @@ final class HybridAnvilRecorder: HybridAnvilRecorderSpec {
     pendingForegroundResume = false
   }
 
+  private func performStop() throws -> [RecordingSegment] {
+    guard state != .stopped else { return segments }
+    pendingForegroundResume = false
+    resumeInFlight = false
+    engine?.stop()
+    engine = nil
+    if writer != nil {
+      try closeSegment(flushStreams: true, flushEncoder: true)
+    }
+    encoder = nil   // ARC releases the AVAudioConverter; no reuse after stop.
+    session.deactivate()
+    try manifestWriter.seal()
+    manifestListeners.emit(manifestPath)
+    state = .stopped
+    return segments
+  }
+
+  private func performRotate(routeChanged: Bool) throws -> RecordingSegment {
+    guard state == .recording, writer != nil else { throw AnvilError(.state, "rotateSegment() is only valid while recording") }
+    writer?.routeChanged = routeChanged
+    if routeChanged {
+      manifestWriter.markDiscontinuity()
+    }
+    let finished = try closeSegment(flushStreams: routeChanged, flushEncoder: false)
+    try openSegment()
+    checkStorage()
+    return finished
+  }
 
   // MARK: - Segments (owner queue)
 
@@ -571,6 +548,16 @@ final class HybridAnvilRecorder: HybridAnvilRecorderSpec {
     guard state == .interrupted, pendingForegroundResume else { return }
     // Let the system finish handing the session back before activating it.
     startResumeChain(after: 0.3)
+  }
+
+  private func handleRouteChanged(_ reason: RouteChangeReason, inputName: String, inputChanged: Bool) {
+    routeListeners.emit(RouteChangeEvent(reason: reason, inputName: inputName, inputChanged: inputChanged, timestampMs: totalDurationMs))
+    guard inputChanged, state == .recording else { return }
+    do {
+      _ = try performRotate(routeChanged: true)
+    } catch {
+      fail(.io, "Segment rotation after route change failed: \(error.localizedDescription)")
+    }
   }
 
   /// Same path as an OS interruption: kill the engine, finalize the segment, emit began

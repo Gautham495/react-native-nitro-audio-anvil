@@ -41,7 +41,7 @@ internal object FolderScanner {
 
     for (file in aacFiles) {
       val index = segmentIndex(file.name) ?: continue  // not our NNNNN.aac scheme
-      val scan =  runCatching { recoverFolder(folder) }.getOrNull()?.let { recovered.add(it) }
+      val scan = runCatching { AdtsFrameScanner.scan(file) }.getOrNull()
       if (scan == null || scan.durationMs <= 0) {
         val wasReferenced = discontinuityByName.containsKey(file.name)
         if (wasReferenced) manifestDirty = true

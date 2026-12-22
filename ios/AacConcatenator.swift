@@ -2,9 +2,6 @@ import Foundation
 
 /// Joins every segment referenced by a recording's manifest into a single ADTS AAC file.
 /// Byte-copy — ADTS is self-synchronising so concatenating frame streams is legal.
-///
-/// A segment that is missing or holds no complete frame is skipped, the same way the
-/// folder scanner drops it; the join fails only when nothing playable is left.
 enum AacConcatenator {
   static func concatenate(folder: URL, output: URL) throws -> RecordingSegment {
     let manifestURL = folder.appendingPathComponent(FolderScanner.manifestName)
@@ -15,50 +12,39 @@ enum AacConcatenator {
       throw AnvilError(.state, "\(folder.lastPathComponent) has no segments")
     }
 
+    let fm = FileManager.default
     guard AnvilFileProtection.createFile(at: output) else {
       throw AnvilError(.io, "Cannot create \(output.path)")
     }
     let out = try FileHandle(forWritingTo: output)
-    var outClosed = false
+    defer { try? out.close() }
 
     let startedAt = Date().timeIntervalSince1970 * 1000
     var totalBytes = 0
     var totalDurationMs = 0.0
     var sampleRate = 0
 
-    do {
-      for entry in parsed.entries {
-        let segURL = folder.appendingPathComponent(entry.filename)
-        guard let scan = try? AdtsFrameScanner.scan(url: segURL), scan.durationMs > 0 else {
-          continue  // missing, empty or not ADTS: nothing to copy
-        }
-        if sampleRate == 0 { sampleRate = scan.sampleRate }
-        guard scan.sampleRate == sampleRate else {
-          throw AnvilError(.state, "\(entry.filename) is \(scan.sampleRate) Hz, expected \(sampleRate) Hz")
-        }
-        let reader = try FileHandle(forReadingFrom: segURL)
-        defer { try? reader.close() }
-        var remaining = scan.validByteCount
-        while remaining > 0 {
-          guard let chunk = try reader.read(upToCount: min(remaining, 1 << 20)), !chunk.isEmpty else { break }
-          try out.write(contentsOf: chunk)
-          totalBytes += chunk.count
-          remaining -= chunk.count
-        }
-        totalDurationMs += scan.durationMs
+    for entry in parsed.entries {
+      let segURL = folder.appendingPathComponent(entry.filename)
+      guard let scan = try AdtsFrameScanner.scan(url: segURL) else {
+        throw AnvilError(.io, "\(entry.filename) is not a valid ADTS AAC file")
       }
-      guard totalBytes > 0 else {
-        throw AnvilError(.state, "\(folder.lastPathComponent) has no playable audio")
+      if sampleRate == 0 { sampleRate = scan.sampleRate }
+      guard scan.sampleRate == sampleRate else {
+        throw AnvilError(.state, "\(entry.filename) is \(scan.sampleRate) Hz, expected \(sampleRate) Hz")
       }
-      try out.anvilFullSync()
-      outClosed = true
-      try out.close()
-    } catch {
-      // Never leave a half-written output behind, and never touch a closed handle.
-      if !outClosed { try? out.close() }
-      try? FileManager.default.removeItem(at: output)
-      throw error
+      let reader = try FileHandle(forReadingFrom: segURL)
+      defer { try? reader.close() }
+      var remaining = scan.validByteCount
+      while remaining > 0 {
+        guard let chunk = try reader.read(upToCount: min(remaining, 1 << 20)), !chunk.isEmpty else { break }
+        try out.write(contentsOf: chunk)
+        totalBytes += chunk.count
+        remaining -= chunk.count
+      }
+      totalDurationMs += scan.durationMs
     }
+    try out.anvilFullSync()
 
     return RecordingSegment(
       index: 0,
@@ -73,7 +59,7 @@ enum AacConcatenator {
       wasInterrupted: false,
       interruptionReason: nil,
       routeChanged: false,
-      sha256: (try? output.anvilSHA256Hex()) ?? ""
+      sha256: try output.anvilSHA256Hex()
     )
   }
 }
